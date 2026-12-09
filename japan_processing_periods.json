@@ -98,5 +98,10 @@
 "month": "2026-09",
 "averageDays": 335.6,
 "provenance": "official"
+},
+{
+"month": "2026-10",
+"averageDays": 346.9,
+"provenance": "official"
 }
 ]
