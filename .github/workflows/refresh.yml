@@ -6,30 +6,34 @@
 # SCRAPERAPI_KEY secret is used only if both direct State Department routes fail.
 #
 # Runs daily: the three government sources each publish about monthly but on an
-# unpredictable day, so a daily poll catches new figures within 24h. Runs are cheap and
-# gentle on the sources — each scraper fetches only what's new: the Visa Bulletin page
-# cache re-fetches only genuinely new months, and MOJ/ISA re-download just the index
-# months missing from the dataset plus a short restatement recheck. Almost every run
-# finds nothing new, passes the regression gate, and commits nothing.
+# unpredictable day, so a daily poll catches new figures within 24h. Monday's run also
+# revalidates the newest two published Visa Bulletins and two rolling months from the
+# trailing 24; this revisits the whole recent window about quarterly without a 24-page
+# burst. Every refresh is stale-safe: a failed revalidation retains the previous page.
 #
-# Once a month (the 1st) the otherwise-immutable Visa Bulletin cache drops its trailing
-# 24 months so State's corrections to recent bulletins are re-fetched; a manual run with
-# full_refresh=true re-downloads the whole cache. Also triggerable from the Actions tab.
+# A manual run with full_refresh=true non-destructively checks every published bulletin.
 
 name: Refresh datasets
 
 on:
   schedule:
-    - cron: "0 3 * * *"
+    # Separate cron strings let github.event.schedule select Monday's weekly audit while
+    # still running exactly once per day. The non-zero minute avoids the busiest boundary.
+    - cron: "17 3 * * 0,2-6"
+    - cron: "17 3 * * 1"
   workflow_dispatch:
     inputs:
       full_refresh:
-        description: "Re-download ALL cached Visa Bulletin pages, not just the trailing window"
+        description: "Non-destructively revalidate every published Visa Bulletin"
         type: boolean
         default: false
 
 permissions:
   contents: write
+
+concurrency:
+  group: refresh-datasets
+  queue: max
 
 jobs:
   refresh:
@@ -37,40 +41,55 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Select Visa Bulletin revalidation mode
+        id: vb-mode
+        env:
+          VB_FULL_REFRESH: ${{ inputs.full_refresh }}
+          VB_SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          mode=none
+          if [ "$VB_FULL_REFRESH" = "true" ]; then
+            mode=all
+          elif [ "$VB_SCHEDULE" = "17 3 * * 1" ]; then
+            mode=weekly
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "Visa Bulletin revalidation mode: $mode"
+
       - name: Restore Visa Bulletin page cache
-        uses: actions/cache@v6
+        id: vb-cache-restore
+        uses: actions/cache/restore@v6
         with:
           path: .cache/vb
-          key: visa-bulletin-pages-${{ github.run_id }}
+          key: visa-bulletin-pages-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: visa-bulletin-pages-
 
-      # The page cache is immutable, so State's corrections to an already-cached bulletin
-      # are otherwise never seen. Once a month, drop the trailing 24 months (where such
-      # corrections realistically land) so the fetch below re-downloads them; a manual
-      # run with full_refresh=true drops the whole cache. Ordinary daily runs keep it.
-      - name: Revalidate recent bulletin pages
+      - name: Test U.S. Visa Bulletin fetcher
         run: |
-          python3 scripts/revalidate_vb_cache.py --self-test
-          if [ "${{ github.event.inputs.full_refresh }}" = "true" ]; then
-            python3 scripts/revalidate_vb_cache.py --cache-dir .cache/vb --all
-          elif [ "$(date -u +%d)" = "01" ]; then
-            python3 scripts/revalidate_vb_cache.py --cache-dir .cache/vb --months 24
-          else
-            echo "Daily incremental: keeping cached bulletin pages."
-          fi
+          python3 scripts/fetch_visa_bulletin.py --self-test
+          python3 -m unittest scripts.test_fetch_visa_bulletin
 
       - name: Refresh U.S. Visa Bulletin
         env:
           SCRAPERAPI_KEY: ${{ secrets.SCRAPERAPI_KEY }}
           SCRAPERAPI_MAX_REQUESTS: "4"
         run: |
-          python3 scripts/fetch_visa_bulletin.py --self-test
-          python3 -m unittest scripts.test_fetch_visa_bulletin
           # State publishes at most the next month's bulletin. Looking six months ahead
           # only probes nonexistent pages and could consume paid proxy credits for 404s.
           END=$(date -u -d "$(date -u +%Y-%m-01) +1 month" +%Y-%m)
           python3 scripts/fetch_visa_bulletin.py --start 2001-12 --end "$END" \
-            --cache-dir .cache/vb --out us_visa_bulletin.json
+            --cache-dir .cache/vb --out us_visa_bulletin.json \
+            --revalidate "${{ steps.vb-mode.outputs.mode }}" \
+            --revalidation-report "$GITHUB_STEP_SUMMARY"
+
+      # Save immediately: successful rolling progress should survive an unrelated Japan
+      # source or freshness-gate failure later in the job. run_attempt keeps reruns
+      # writable even though Actions cache entries themselves are immutable.
+      - name: Save Visa Bulletin page cache
+        uses: actions/cache/save@v6
+        with:
+          path: .cache/vb
+          key: ${{ steps.vb-cache-restore.outputs.cache-primary-key }}
 
       - name: Refresh Japan flow (MOJ monthly Excel)
         run: |
@@ -84,9 +103,8 @@ jobs:
           python3 scripts/fetch_isa_periods.py --self-test
           python3 scripts/fetch_isa_periods.py --merge-into japan_processing_periods.json
 
-      # A partial fetch (site flake) would shrink a blind-written file; restore any dataset
-      # that lost records so the run commits only the datasets that genuinely grew and
-      # never propagates a regression to app installs.
+      # Final defense-in-depth: restore any dataset that unexpectedly lost records so a
+      # source or parser regression can never propagate a shrink to app installs.
       - name: Guard against dataset regressions
         run: |
           python3 scripts/check_dataset_regression.py --self-test

@@ -15,6 +15,10 @@ Usage:
     python3 scripts/fetch_visa_bulletin.py --start 2016-01 --end 2025-12 \
         --out PRETA/Resources/SeedData/us_visa_bulletin.json
 
+    # Weekly stale-safe audit (newest two published + two rolling recent months):
+    python3 scripts/fetch_visa_bulletin.py --start 2001-12 --end 2026-08 \
+        --cache-dir .cache/vb --out us_visa_bulletin.json --revalidate weekly
+
     # Parse a local page (offline / testing):
     python3 scripts/fetch_visa_bulletin.py --parse-file page.html --month 2024-06
 
@@ -25,6 +29,7 @@ Only the Python standard library is used.
 """
 
 import argparse
+import hashlib
 import html as htmllib
 import json
 import os
@@ -35,12 +40,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import namedtuple
+from datetime import datetime, timezone
 from pathlib import Path
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15"
 PRIMARY_HOST = "travel.state.gov"
 OFFICIAL_FALLBACK_HOST = "childabduction.state.gov"
 OFFICIAL_HOSTS = {PRIMARY_HOST, OFFICIAL_FALLBACK_HOST}
+BULLETIN_INDEX_PATH = "/content/travel/en/legal/visa-law0/visa-bulletin.html"
 SCRAPERAPI_ENDPOINT = "https://api.scraperapi.com/"
 SCRAPERAPI_TIMEOUT = 75
 SCRAPERAPI_MAX_COST = "10"
@@ -48,6 +55,8 @@ SCRAPERAPI_DEFAULT_MAX_REQUESTS = 4
 MONTH_NAMES = ["january", "february", "march", "april", "may", "june", "july",
                "august", "september", "october", "november", "december"]
 DownloadResult = namedtuple("DownloadResult", "body status failure")
+PageFetchResult = namedtuple("PageFetchResult", "body disposition source")
+RevalidationPlan = namedtuple("RevalidationPlan", "hot warm")
 
 # Row-label prefix (normalized: lowercased, spaces/hyphens removed) -> USCategory raw value.
 CATEGORY_MAP = {
@@ -79,6 +88,7 @@ EXPECTED_CATEGORIES = {
     "F1", "F2A", "F2B", "F3", "F4",
     "EB1", "EB2", "EB3", "EB4", "EB5",
 }
+EXPECTED_AREAS = {"worldwide", "china", "india", "mexico", "philippines"}
 
 
 def resolve_category(label, section):
@@ -308,9 +318,9 @@ def _validation_failure(raw, month_key):
 
     A nonempty parse alone is insufficient: parse_bulletin stamps the caller-supplied
     month onto every row, so a redirect to an older bulletin would otherwise silently
-    relabel valid-but-wrong data. Requiring near-complete worldwide category coverage
-    also rejects truncated HTTP 200 responses while tolerating March 2003's one malformed
-    source row.
+    relabel valid-but-wrong data. Historical pages require complete worldwide category
+    coverage (with one documented March 2003 exception); modern pages require the full
+    100-cell schema, rejecting truncated HTTP 200 responses before publication or caching.
     """
     year, month = (int(part) for part in month_key.split("-"))
     title_match = re.search(r"<title[^>]*>(.*?)</title>", raw, flags=re.S | re.I)
@@ -331,9 +341,33 @@ def _validation_failure(raw, month_key):
             entry["category"] for entry in entries
             if entry["table"] == table and entry["area"] == "worldwide"
         }
-        if len(categories & EXPECTED_CATEGORIES) < 9:
+        # March 2003 contains one malformed source row; it is the sole known historical
+        # exception. A modern 9/10-category page is more likely truncated and must never
+        # replace a complete cache entry.
+        minimum_categories = 9 if month_key == "2003-03" else len(EXPECTED_CATEGORIES)
+        if len(categories & EXPECTED_CATEGORIES) < minimum_categories:
             missing = ", ".join(sorted(EXPECTED_CATEGORIES - categories))
             return f"incomplete {table} worldwide categories (missing: {missing})"
+
+    if (year, month) >= (2015, 10):
+        actual_keys = {
+            (entry["table"], entry["category"], entry["area"])
+            for entry in entries
+        }
+        expected_keys = {
+            (table, category, area)
+            for table in required_tables
+            for category in EXPECTED_CATEGORIES
+            for area in EXPECTED_AREAS
+        }
+        missing_keys = expected_keys - actual_keys
+        if missing_keys:
+            examples = ", ".join(
+                "/".join(key) for key in sorted(missing_keys)[:3])
+            return (
+                f"incomplete modern bulletin schema "
+                f"({len(missing_keys)} missing cells; examples: {examples})"
+            )
     return None
 
 
@@ -452,8 +486,16 @@ class ScraperAPIFallback:
         return result
 
 
+def write_cache_page_atomic(cache_file, body):
+    """Replace one cached page atomically, so an interrupted write preserves the old copy."""
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    temporary = cache_file.with_name(f".{cache_file.name}.tmp")
+    temporary.write_text(body, encoding="utf-8")
+    temporary.replace(cache_file)
+
+
 def _validated_body(result, source_url, month_key, cache_file):
-    """Accept and cache only HTML that actually contains Visa Bulletin data."""
+    """Accept and optionally cache only HTML that actually contains Visa Bulletin data."""
     if result.body is None:
         return None
     failure = _validation_failure(result.body, month_key)
@@ -462,31 +504,48 @@ def _validated_body(result, source_url, month_key, cache_file):
               file=sys.stderr)
         return None
     if cache_file:
-        cache_file.write_text(result.body, encoding="utf-8")
+        write_cache_page_atomic(cache_file, result.body)
     return result.body
 
 
-def fetch_page(year, month, cache_dir, retries=3, scraperapi=None):
+def fetch_page_result(
+        year, month, cache_dir, retries=3, scraperapi=None, force_refresh=False,
+        allow_scraperapi=True, cache_fresh=True):
+    """Fetch one bulletin and describe whether it came from cache, network, or stale data.
+
+    A forced refresh retains a validated cached page until a validated replacement has
+    arrived. If every network route fails, the old page is returned with disposition
+    ``stale`` and is never modified. Callers doing additional semantic validation can set
+    ``cache_fresh=False`` and commit the candidate themselves afterward.
+    """
     cache_file = cache_dir / f"{year:04d}-{month:02d}.html" if cache_dir else None
     month_key = f"{year:04d}-{month:02d}"
+    cached = None
     if cache_file and cache_file.exists():
         cached = cache_file.read_text(encoding="utf-8", errors="replace")
         failure = _validation_failure(cached, month_key)
         if failure is None:
-            return cached
-        print(f"  ! ignoring invalid cached bulletin {cache_file}: {failure}",
-              file=sys.stderr)
+            if not force_refresh:
+                return PageFetchResult(cached, "cache_hit", str(cache_file))
+        else:
+            cached = None
+            print(f"  ! ignoring invalid cached bulletin {cache_file}: {failure}",
+                  file=sys.stderr)
 
-    scraperapi = scraperapi or ScraperAPIFallback.from_environment()
+    if allow_scraperapi:
+        scraperapi = scraperapi or ScraperAPIFallback.from_environment()
+    else:
+        scraperapi = ScraperAPIFallback("", 0)
     primary_urls = bulletin_urls(year, month, PRIMARY_HOST)
     official_fallback_urls = bulletin_urls(year, month, OFFICIAL_FALLBACK_HOST)
+    cache_target = cache_file if cache_fresh else None
 
     for primary_url, official_fallback_url in zip(primary_urls, official_fallback_urls):
         primary = _download_result(primary_url, retries=retries)
         bot_blocked = primary.status == 403 or _looks_like_bot_block(primary)
-        body = _validated_body(primary, primary_url, month_key, cache_file)
+        body = _validated_body(primary, primary_url, month_key, cache_target)
         if body is not None:
-            return body
+            return PageFetchResult(body, "refreshed", primary_url)
         if primary.status == 404:
             continue  # The canonical host reached the origin: try the alternate slug.
 
@@ -498,10 +557,10 @@ def fetch_page(year, month, cache_dir, retries=3, scraperapi=None):
             or _looks_like_bot_block(official_fallback)
         )
         body = _validated_body(
-            official_fallback, official_fallback_url, month_key, cache_file)
+            official_fallback, official_fallback_url, month_key, cache_target)
         if body is not None:
             print(f"  ↪ official-host fallback for {primary_url}", file=sys.stderr)
-            return body
+            return PageFetchResult(body, "refreshed", official_fallback_url)
         if official_fallback.status == 404:
             # Both hostnames serve the same State AEM content. This is an authoritative
             # "not published under this slug", so do not buy the same 404 from a proxy.
@@ -512,10 +571,126 @@ def fetch_page(year, month, cache_dir, retries=3, scraperapi=None):
         else:
             proxied = None
         if proxied is not None:
-            body = _validated_body(proxied, primary_url, month_key, cache_file)
+            body = _validated_body(proxied, primary_url, month_key, cache_target)
             if body is not None:
-                return body
-    return None
+                return PageFetchResult(body, "refreshed", "scraperapi")
+
+    if cached is not None:
+        print(f"  ↪ retaining validated stale cache for {month_key}", file=sys.stderr)
+        return PageFetchResult(cached, "stale", str(cache_file))
+    return PageFetchResult(None, "unavailable", None)
+
+
+def fetch_page(
+        year, month, cache_dir, retries=3, scraperapi=None,
+        allow_scraperapi=True):
+    """Backward-compatible body-only page fetch used by the incremental rebuild."""
+    return fetch_page_result(
+        year, month, cache_dir, retries=retries, scraperapi=scraperapi,
+        allow_scraperapi=allow_scraperapi).body
+
+
+def extract_archive_links(raw):
+    """Normalized monthly/update page links from the State Visa Bulletin archive index."""
+    links = {}
+    anchor_pattern = re.compile(
+        r"<a\b[^>]*\bhref\s*=\s*(['\"])(.*?)\1[^>]*>(.*?)</a>",
+        flags=re.S | re.I,
+    )
+    for match in anchor_pattern.finditer(raw):
+        href = htmllib.unescape(match.group(2).strip())
+        path = urllib.parse.urlsplit(
+            urllib.parse.urljoin(f"https://{PRIMARY_HOST}", href)
+        ).path
+        if "/visa-bulletin/" not in path or not path.endswith(".html"):
+            continue
+        label = strip_tags(match.group(3))
+        if label:
+            links[path] = label
+    return [
+        {"path": path, "label": links[path]}
+        for path in sorted(links)
+    ]
+
+
+def fetch_archive_links(retries=3):
+    """Read the archive index from official hosts; paid proxy is intentionally unused."""
+    for host in (PRIMARY_HOST, OFFICIAL_FALLBACK_HOST):
+        url = f"https://{host}{BULLETIN_INDEX_PATH}"
+        result = _download_result(url, retries=retries)
+        if result.body is None:
+            continue
+        links = extract_archive_links(result.body)
+        # A challenge/error page can be HTTP 200. Requiring several bulletin links keeps
+        # such pages from replacing a healthy index baseline.
+        if len(links) >= 12:
+            return links, url
+        print(f"  ! invalid Visa Bulletin archive index from {url}: "
+              f"only {len(links)} bulletin links", file=sys.stderr)
+    return None, None
+
+
+def archive_link_requires_attention(item):
+    """Whether an archive entry appears to announce a correction or special update."""
+    return bool(re.search(
+        r"revis|update|correct|supplement",
+        f"{item.get('path', '')} {item.get('label', '')}",
+        flags=re.I,
+    ))
+
+
+def _github_command_escape(value):
+    """Escape untrusted text embedded in a GitHub Actions workflow command."""
+    return str(value).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _emit_archive_warning(item):
+    label = item["label"]
+    url = f"https://{PRIMARY_HOST}{item['path']}"
+    message = _github_command_escape(f"{label}: {url}")
+    print(f"::warning title=Visa Bulletin archive update::{message}")
+
+
+def update_archive_index_state(state, links, now):
+    """Merge an archive baseline and return additions, missing links, and initialization.
+
+    State's archive index is cumulative. A truncated-but-plausible HTTP response must not
+    erase hundreds of previously observed links and make them all look new next week.
+    """
+    timestamp = _utc_timestamp(now)
+    previous = state.get("archiveIndex", {})
+    if not isinstance(previous, dict):
+        previous = {}
+    old_links = {
+        item.get("path"): item.get("label")
+        for item in previous.get("links", [])
+        if isinstance(item, dict) and item.get("path")
+    }
+    new_links = {item["path"]: item["label"] for item in links}
+    initialized = not old_links
+    additions = [] if initialized else [
+        {"path": path, "label": label}
+        for path, label in sorted(new_links.items())
+        if old_links.get(path) != label
+    ]
+    missing = [
+        {"path": path, "label": label}
+        for path, label in sorted(old_links.items())
+        if path not in new_links
+    ]
+    merged_links = dict(old_links)
+    merged_links.update(new_links)
+    state["archiveIndex"] = {
+        "lastAttemptAt": timestamp,
+        "lastCheckedAt": timestamp,
+        "lastStatus": "partial" if missing else "refreshed",
+        "latestLinkCount": len(new_links),
+        "links": [
+            {"path": path, "label": label}
+            for path, label in sorted(merged_links.items())
+        ],
+    }
+    return additions, missing, initialized
 
 
 def month_range(start, end):
@@ -531,6 +706,177 @@ def month_range(start, end):
 def parse_month_arg(value):
     year, month = value.split("-")
     return int(year), int(month)
+
+
+def _month_key(value):
+    year, month = value
+    return f"{year:04d}-{month:02d}"
+
+
+def _month_tuple(value):
+    match = re.fullmatch(r"(\d{4})-(\d{2})", value or "")
+    if match is None:
+        return None
+    year, month = int(match.group(1)), int(match.group(2))
+    if not 1 <= month <= 12:
+        return None
+    return year, month
+
+
+def published_month_keys(rows, cache_dir, start, end):
+    """Known published months from the baseline dataset and validated cached pages."""
+    months = set()
+    for row in rows:
+        parsed = _month_tuple(row.get("bulletinMonth")) if isinstance(row, dict) else None
+        if parsed is not None and start <= parsed <= end:
+            months.add(_month_key(parsed))
+
+    if cache_dir and cache_dir.exists():
+        for cache_file in cache_dir.glob("????-??.html"):
+            parsed = _month_tuple(cache_file.stem)
+            if parsed is None or not start <= parsed <= end:
+                continue
+            raw = cache_file.read_text(encoding="utf-8", errors="replace")
+            if _validation_failure(raw, cache_file.stem) is None:
+                months.add(cache_file.stem)
+    return sorted(months)
+
+
+def select_revalidation_months(months, state, mode, window=24, hot_count=2,
+                               warm_count=2):
+    """Choose high-risk and rolling audit months from actual published bulletins.
+
+    Weekly mode always checks the newest ``hot_count`` months. It also checks the
+    least-recently-attempted ``warm_count`` months in the remainder of the newest
+    ``window``. Attempts, not only successes, advance rotation so one persistently
+    blocked page cannot starve every other month.
+    """
+    known = sorted(set(months))
+    if mode == "none" or not known:
+        return RevalidationPlan([], [])
+    if mode not in {"weekly", "all"}:
+        raise ValueError(f"unknown revalidation mode: {mode}")
+
+    hot = list(reversed(known[-hot_count:]))
+    if mode == "all":
+        hot_set = set(hot)
+        return RevalidationPlan(hot, [
+            month for month in reversed(known) if month not in hot_set
+        ])
+
+    recent = known[-window:]
+    hot = list(reversed(recent[-hot_count:]))
+    hot_set = set(hot)
+    month_state = state.get("months", {}) if isinstance(state, dict) else {}
+
+    def attempt_order(month):
+        details = month_state.get(month, {})
+        attempted = details.get("lastAttemptAt", "") if isinstance(details, dict) else ""
+        return attempted, month
+
+    warm_pool = [month for month in recent if month not in hot_set]
+    warm = sorted(warm_pool, key=attempt_order)[:warm_count]
+    return RevalidationPlan(hot, warm)
+
+
+def _semantic_map(entries):
+    return {
+        (entry["table"], entry["category"], entry["area"]): entry["status"]
+        for entry in entries
+    }
+
+
+def semantic_changes(old_entries, new_entries):
+    """Cell-level changes, ignoring HTML, row order, month, and provenance metadata."""
+    old = _semantic_map(old_entries)
+    new = _semantic_map(new_entries)
+    changes = []
+    for key in sorted(set(old) | set(new)):
+        before, after = old.get(key), new.get(key)
+        if before == after:
+            continue
+        kind = "added" if key not in old else "removed" if key not in new else "changed"
+        changes.append((kind, key, before, after))
+    return changes
+
+
+def semantic_hash(entries):
+    stable = [
+        [*key, status]
+        for key, status in sorted(_semantic_map(entries).items())
+    ]
+    return hashlib.sha256(
+        json.dumps(stable, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _utc_timestamp(now):
+    return (
+        now.astimezone(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def record_revalidation_attempt(
+        state, month_key, now, disposition, semantic_hash=None):
+    state.setdefault("version", 1)
+    months = state.setdefault("months", {})
+    details = months.setdefault(month_key, {})
+    timestamp = _utc_timestamp(now)
+    details["lastAttemptAt"] = timestamp
+    details["lastStatus"] = disposition
+    if disposition == "refreshed":
+        details["lastCheckedAt"] = timestamp
+        if semantic_hash is not None:
+            details["semanticHash"] = semantic_hash
+
+
+def _load_revalidation_state(path):
+    empty = {"version": 1, "months": {}}
+    if path is None or not path.exists():
+        return empty
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        print(f"  ! ignoring unreadable revalidation state {path}: {error}",
+              file=sys.stderr)
+        return empty
+    if not isinstance(state, dict) or not isinstance(state.get("months", {}), dict):
+        print(f"  ! ignoring malformed revalidation state {path}", file=sys.stderr)
+        return empty
+    state.setdefault("version", 1)
+    state.setdefault("months", {})
+    return state
+
+
+def _write_text_atomic(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(path)
+
+
+def _group_entries_by_month(rows, requested_months):
+    requested = set(requested_months)
+    grouped = {}
+    for row in rows:
+        parsed = _month_tuple(row.get("bulletinMonth")) if isinstance(row, dict) else None
+        if parsed in requested:
+            grouped.setdefault(parsed, []).append(row)
+    return grouped
+
+
+def _format_semantic_changes(month_key, changes):
+    lines = []
+    for kind, (table, category, area), before, after in changes:
+        lines.append(
+            f"{month_key} {kind} {table}/{category}/{area}: "
+            f"{before if before is not None else '∅'} → "
+            f"{after if after is not None else '∅'}"
+        )
+    return lines
 
 
 # ------------------------------------------------------------------ self-test
@@ -737,6 +1083,12 @@ def main():
     parser.add_argument("--parse-file", type=Path, help="Parse a local HTML file instead of fetching")
     parser.add_argument("--month", help="YYYY-MM for --parse-file")
     parser.add_argument("--delay", type=float, default=1.5, help="Seconds between fetches")
+    parser.add_argument(
+        "--revalidate", choices=("none", "weekly", "all"), default="none",
+        help="Non-destructively refresh weekly hot/rolling months or all published months")
+    parser.add_argument(
+        "--revalidation-report", type=Path,
+        help="Append a Markdown summary of semantic revalidation results")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
 
@@ -761,35 +1113,264 @@ def main():
         cache_dir.mkdir(parents=True, exist_ok=True)
 
     months = list(month_range(args.start, args.end))
-    entries_by_month = {}
+    baseline_rows = []
+    if args.out.exists():
+        baseline_rows = json.loads(args.out.read_text(encoding="utf-8"))
+        if not isinstance(baseline_rows, list):
+            raise ValueError(f"{args.out}: expected a JSON array")
+    entries_by_month = _group_entries_by_month(baseline_rows, months)
+
+    state_path = cache_dir / ".revalidation-state.json" if cache_dir else None
+    if args.revalidate == "none":
+        state = {"version": 1, "months": {}}
+        plan = RevalidationPlan([], [])
+    else:
+        state = _load_revalidation_state(state_path)
+        known_months = published_month_keys(
+            baseline_rows, cache_dir, args.start, args.end)
+        plan = select_revalidation_months(known_months, state, args.revalidate)
+    hot_months, warm_months = set(plan.hot), set(plan.warm)
+    revalidation_months = hot_months | warm_months
+    revalidation_outcomes = []
+    semantic_change_lines = []
+    archive_change_lines = []
+    now = datetime.now(timezone.utc)
+
+    if args.revalidate != "none":
+        print(
+            f"Revalidation {args.revalidate}: hot={plan.hot or 'none'}, "
+            f"warm={plan.warm or 'none'}"
+        )
+        archive_links, archive_source = fetch_archive_links()
+        if archive_links is None:
+            archive_state = state.setdefault("archiveIndex", {})
+            archive_state["lastAttemptAt"] = _utc_timestamp(now)
+            archive_state["lastStatus"] = "unavailable"
+            revalidation_outcomes.append(
+                "archive index unavailable; retained previous link baseline")
+        else:
+            additions, missing, initialized = update_archive_index_state(
+                state, archive_links, now)
+            if initialized:
+                revalidation_outcomes.append(
+                    f"archive index baseline initialized ({len(archive_links)} links)")
+                noteworthy_links = [
+                    item for item in archive_links
+                    if archive_link_requires_attention(item)
+                ]
+            elif additions:
+                revalidation_outcomes.append(
+                    f"archive index added or relabeled {len(additions)} link(s)")
+                noteworthy_links = additions
+            else:
+                revalidation_outcomes.append(
+                    f"archive index unchanged ({len(archive_links)} links)")
+                noteworthy_links = []
+            if missing:
+                detail = (
+                    f"archive index response omitted {len(missing)} previously seen "
+                    "link(s); retained the cumulative baseline"
+                )
+                revalidation_outcomes.append(detail)
+                print(
+                    "::warning title=Visa Bulletin archive index incomplete::"
+                    + _github_command_escape(detail)
+                )
+            for item in noteworthy_links:
+                requires_attention = archive_link_requires_attention(item)
+                marker = " ⚠️ update/revision" if requires_attention else ""
+                line = (
+                    f"[{item['label']}](https://{PRIMARY_HOST}{item['path']})"
+                    f"{marker}"
+                )
+                archive_change_lines.append(line)
+                print(f"  ↪ archive link {line}")
+                if requires_attention:
+                    _emit_archive_warning(item)
+            print(f"  ↪ archive index via {archive_source}", file=sys.stderr)
+
     scraperapi = ScraperAPIFallback.from_environment()
-    fetched = 0
+    available = 0
     # Fetch newest first so the bounded paid fallback is spent on the freshness-critical
-    # months during a wider cache revalidation. Flatten chronologically before writing.
+    # genuinely-new and hot months. Warm/history refreshes never use the paid fallback.
     for year, month in reversed(months):
-        cached = cache_dir and (cache_dir / f"{year:04d}-{month:02d}.html").exists()
-        raw = fetch_page(year, month, cache_dir, scraperapi=scraperapi)
-        if not cached and args.delay:
+        month_tuple = (year, month)
+        month_key = _month_key(month_tuple)
+        cache_file = cache_dir / f"{month_key}.html" if cache_dir else None
+        cached = bool(cache_file and cache_file.exists())
+
+        if month_key in revalidation_months:
+            # The workflow deliberately saves cache/state before later datasets run. If
+            # that run subsequently fails before committing JSON, the next audit can
+            # have a valid cached baseline but no corresponding dataset rows. Restore
+            # those rows before comparing a fresh candidate so the schema guard remains
+            # effective and the cache-backed month is not omitted from output.
+            if month_tuple not in entries_by_month and cached:
+                cached_raw = cache_file.read_text(
+                    encoding="utf-8", errors="replace")
+                if _validation_failure(cached_raw, month_key) is None:
+                    cached_entries = parse_bulletin(cached_raw, month_key)
+                    if cached_entries:
+                        entries_by_month[month_tuple] = cached_entries
+
+            result = fetch_page_result(
+                year, month, cache_dir, scraperapi=scraperapi,
+                force_refresh=True,
+                # Only the two newest published months may share the paid safety net.
+                allow_scraperapi=month_key in hot_months,
+                # The candidate is cached only after the semantic/schema check below.
+                cache_fresh=False,
+            )
+            raw = result.body
+            record_revalidation_attempt(
+                state, month_key, now,
+                "candidate" if result.disposition == "refreshed" else result.disposition,
+                semantic_hash=None)
+
+            if result.disposition == "refreshed":
+                fresh_entries = parse_bulletin(raw, month_key)
+                old_entries = entries_by_month.get(month_tuple, [])
+                changes = semantic_changes(old_entries, fresh_entries)
+                old_keys = set(_semantic_map(old_entries))
+                fresh_keys = set(_semantic_map(fresh_entries))
+
+                # A published month's cell schema should not silently change during an
+                # unattended correction check. Status-only changes are safe to apply;
+                # added/removed cells require a parser/source review.
+                if old_entries and old_keys != fresh_keys:
+                    record_revalidation_attempt(
+                        state, month_key, now, "schema_mismatch", semantic_hash=None)
+                    detail = (
+                        f"{month_key}: rejected schema change "
+                        f"({len(old_keys)} → {len(fresh_keys)} cells)"
+                    )
+                    print(f"  ! {detail}", file=sys.stderr)
+                    revalidation_outcomes.append(detail)
+                else:
+                    if cache_file:
+                        write_cache_page_atomic(cache_file, raw)
+                    # Preserve the existing array order when the normalized cells are
+                    # identical. The accepted HTML may have reordered tables/columns,
+                    # and the next ordinary cache read must not create a JSON-only diff.
+                    if changes or not old_entries:
+                        entries_by_month[month_tuple] = fresh_entries
+                    digest = semantic_hash(fresh_entries)
+                    record_revalidation_attempt(
+                        state, month_key, now, "refreshed", semantic_hash=digest)
+                    if changes:
+                        lines = _format_semantic_changes(month_key, changes)
+                        semantic_change_lines.extend(lines)
+                        print(f"  ↪ {month_key}: {len(changes)} semantic correction(s)")
+                        for line in lines:
+                            print(f"    {line}")
+                        revalidation_outcomes.append(
+                            f"{month_key}: accepted {len(changes)} semantic correction(s)")
+                    else:
+                        revalidation_outcomes.append(f"{month_key}: unchanged")
+            else:
+                # Stale HTML or baseline JSON remains authoritative for this run.
+                if raw is not None and month_tuple not in entries_by_month:
+                    stale_entries = parse_bulletin(raw, month_key)
+                    if stale_entries:
+                        entries_by_month[month_tuple] = stale_entries
+                revalidation_outcomes.append(
+                    f"{month_key}: retained previous data ({result.disposition})")
+        else:
+            old_entries = entries_by_month.get(month_tuple, [])
+            if old_entries:
+                # Existing JSON with a cache hole is recovery, not publication or
+                # correction revalidation. Defer cache replacement until the candidate
+                # matches both the baseline schema and semantic values. Status changes
+                # are intentionally left for a selected, reported audit.
+                result = fetch_page_result(
+                    year, month, cache_dir, scraperapi=scraperapi,
+                    allow_scraperapi=False, cache_fresh=False)
+                raw = result.body
+                if raw is not None:
+                    entries = parse_bulletin(raw, month_key)
+                    old_keys = set(_semantic_map(old_entries))
+                    fresh_keys = set(_semantic_map(entries))
+                    changes = semantic_changes(old_entries, entries)
+                    if old_keys != fresh_keys:
+                        detail = (
+                            f"{month_key}: cache recovery rejected schema change "
+                            f"({len(old_keys)} → {len(fresh_keys)} cells)"
+                        )
+                        print(f"  ! {detail}", file=sys.stderr)
+                        print(
+                            "::warning title=Visa Bulletin cache recovery deferred::"
+                            + _github_command_escape(detail)
+                        )
+                    elif result.disposition == "refreshed" and changes:
+                        detail = (
+                            f"{month_key}: cache recovery found {len(changes)} "
+                            "semantic change(s); deferred to scheduled revalidation"
+                        )
+                        print(f"  ! {detail}", file=sys.stderr)
+                        print(
+                            "::warning title=Visa Bulletin correction pending::"
+                            + _github_command_escape(detail)
+                        )
+                    else:
+                        if result.disposition == "refreshed" and cache_file:
+                            write_cache_page_atomic(cache_file, raw)
+                        # A valid cache can be ahead of JSON when a prior revalidation's
+                        # cache save succeeded but a later workflow step failed.
+                        if changes:
+                            entries_by_month[month_tuple] = entries
+            else:
+                # With no prior rows, this is a genuinely new month. The downloader's
+                # full modern-schema validation is the publication guard.
+                raw = fetch_page(
+                    year, month, cache_dir, scraperapi=scraperapi,
+                    allow_scraperapi=True)
+                if raw is not None:
+                    entries = parse_bulletin(raw, month_key)
+                    if entries:
+                        entries_by_month[month_tuple] = entries
+
+        if (month_key in revalidation_months or not cached) and args.delay:
             time.sleep(args.delay)
-        if raw is None:
-            continue
-        month_key = f"{year:04d}-{month:02d}"
-        entries = parse_bulletin(raw, month_key)
+
+        entries = entries_by_month.get(month_tuple, [])
         if entries:
-            fetched += 1
-            entries_by_month[(year, month)] = entries
+            available += 1
             print(f"  {year}-{month:02d}: {len(entries)} entries")
         else:
-            print(f"  {year}-{month:02d}: no tables parsed", file=sys.stderr)
+            print(f"  {year}-{month:02d}: unavailable; no previous rows",
+                  file=sys.stderr)
 
     all_entries = [
         entry
         for year, month in months
         for entry in entries_by_month.get((year, month), [])
     ]
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(all_entries, indent=0))
-    print(f"\nWrote {len(all_entries)} entries from {fetched}/{len(months)} months "
+    _write_text_atomic(args.out, json.dumps(all_entries, indent=0))
+    if state_path and args.revalidate != "none":
+        _write_text_atomic(state_path, json.dumps(state, indent=2, sort_keys=True))
+
+    if args.revalidation_report and args.revalidate != "none":
+        report = [
+            "",
+            "## Visa Bulletin revalidation",
+            "",
+            f"- Mode: `{args.revalidate}`",
+            f"- Hot months: {', '.join(plan.hot) if plan.hot else 'none'}",
+            f"- Rolling/history months: {', '.join(plan.warm) if plan.warm else 'none'}",
+            "",
+        ]
+        report.extend(f"- {outcome}" for outcome in revalidation_outcomes)
+        if semantic_change_lines:
+            report.extend(["", "### Cell changes", ""])
+            report.extend(f"- {line}" for line in semantic_change_lines)
+        if archive_change_lines:
+            report.extend(["", "### Archive links requiring attention", ""])
+            report.extend(f"- {line}" for line in archive_change_lines)
+        args.revalidation_report.parent.mkdir(parents=True, exist_ok=True)
+        with args.revalidation_report.open("a", encoding="utf-8") as summary:
+            summary.write("\n".join(report) + "\n")
+
+    print(f"\nWrote {len(all_entries)} entries from {available}/{len(months)} months "
           f"to {args.out}")
     return 0
 
