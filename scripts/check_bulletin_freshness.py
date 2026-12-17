@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Fail (exit 1) when the newest Visa Bulletin month in the dataset is older than the
-publication schedule implies it should be.
+"""Fail (exit 1) when a required Visa Bulletin month is missing from the dataset.
 
 Why: the fetcher must treat a missing month as "not published yet", so when
 travel.state.gov started bot-blocking (Cloudflare 403s, July 2026) the daily runs
@@ -17,6 +16,7 @@ Usage:
 import json
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 
 def expected_month(today):
@@ -27,6 +27,11 @@ def expected_month(today):
         if month == 13:
             year, month = year + 1, 1
     return f"{year:04d}-{month:02d}"
+
+
+def missing_months(months, today):
+    """A newer release doesn't imply that the current month was retrieved."""
+    return sorted({today.strftime("%Y-%m"), expected_month(today)} - months)
 
 
 def self_test():
@@ -41,6 +46,11 @@ def self_test():
         if got != want:
             print(f"SELF-TEST FAILED: {today} -> {got}, want {want}")
             return 1
+    for day in (17, 20):
+        today = date(2026, 12, day)
+        if missing_months({"2026-11", "2027-01"}, today) != ["2026-12"]:
+            print("SELF-TEST FAILED: January must not hide a missing December")
+            return 1
     print("SELF-TEST PASSED")
     return 0
 
@@ -49,13 +59,15 @@ def main():
     if "--self-test" in sys.argv:
         return self_test()
     path = sys.argv[1]
-    rows = json.load(open(path))
-    newest = max(r["bulletinMonth"] for r in rows)
-    expected = expected_month(datetime.now(timezone.utc).date())
-    if newest >= expected:
-        print(f"Bulletin freshness OK: newest {newest} (expected ≥ {expected})")
+    rows = json.loads(Path(path).read_text(encoding="utf-8"))
+    months = {r["bulletinMonth"] for r in rows}
+    newest = max(months, default="none")
+    today = datetime.now(timezone.utc).date()
+    missing = missing_months(months, today)
+    if not missing:
+        print(f"Bulletin freshness OK: newest {newest} (required through {expected_month(today)})")
         return 0
-    print(f"STALE BULLETIN: newest is {newest} but {expected} should be published by "
+    print(f"STALE BULLETIN: newest is {newest} but {', '.join(missing)} should be published by "
           "now. The fetch is likely being blocked — check the '! HTTP ...' lines in "
           "the fetch step. Manual recovery: save the bulletin page in a browser, then "
           "fetch_visa_bulletin.py --parse-file page.html --month YYYY-MM --out ... and "

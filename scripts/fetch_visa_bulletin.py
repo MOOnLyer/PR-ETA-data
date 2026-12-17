@@ -9,6 +9,7 @@ Source: https://travel.state.gov/.../visa-bulletin/{fiscalYear}/visa-bulletin-fo
 The bulletin tables are static HTML, so JavaScript rendering is not required.
 If Cloudflare blocks that canonical host, the fetcher tries the same State Department
 content on an official sibling host, then optionally ScraperAPI when SCRAPERAPI_KEY is set.
+For missing modern months only, it can recover State's PDF from the AILA library.
 
 Usage:
     # Fetch a range and write the canonical dataset:
@@ -25,12 +26,13 @@ Usage:
     # Run the built-in parser self-test (no network):
     python3 scripts/fetch_visa_bulletin.py --self-test
 
-Only the Python standard library is used.
+Only the PDF fallback requires pdfplumber.
 """
 
 import argparse
 import hashlib
 import html as htmllib
+import http.client
 import json
 import os
 import re
@@ -40,8 +42,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import namedtuple
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
+
+if __package__:
+    from . import visa_bulletin_pdf
+else:
+    import visa_bulletin_pdf
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15"
 PRIMARY_HOST = "travel.state.gov"
@@ -81,9 +88,7 @@ SUBCATEGORY_MAP = {
 EB5_SET_ASIDES = (("rural", "EB5R"),
                   ("highunemployment", "EB5H"),
                   ("infrastructure", "EB5I"))
-# Page-validation only: the mainline preferences that every era's bulletin publishes.
-# The sub-categories above are deliberately excluded — the set-asides did not exist
-# before 2022, so requiring them would reject two decades of pages as malformed.
+# The base preferences predate the two-chart format and the EB-5 set-asides.
 EXPECTED_CATEGORIES = {
     "F1", "F2A", "F2B", "F3", "F4",
     "EB1", "EB2", "EB3", "EB4", "EB5",
@@ -191,7 +196,10 @@ def parse_cutoff_date(token):
         return None
     # Two-digit year: cutoffs range ~1988..present. Years <= 40 are 2000s, else 1900s.
     year = 2000 + yy if yy <= 40 else 1900 + yy
-    return f"{year:04d}-{month:02d}-{int(day):02d}"
+    try:
+        return date(year, month, int(day)).isoformat()
+    except ValueError:
+        return None
 
 
 def fiscal_year_dir(year, month):
@@ -271,11 +279,16 @@ def _area_header(rows):
 
 
 def parse_bulletin(raw, month_key):
-    """Returns canonical entry dicts for one bulletin month, across the bulletin's
-    format history (2001 -> present)."""
+    """Parse the HTML charts across the bulletin's format history (2001 -> present)."""
+    tables = ((_table_type(raw, table_html), rows) for table_html, rows in _iter_tables(raw))
+    return _parse_charts(tables, month_key)
+
+
+def _parse_charts(tables, month_key):
+    """Map labeled HTML or PDF charts to the same canonical cells."""
     entries = []
     seen = set()
-    for table_html, rows in _iter_tables(raw):
+    for table, rows in tables:
         if not rows:
             continue
         header_index, col_area = _area_header(rows)
@@ -284,8 +297,6 @@ def parse_bulletin(raw, month_key):
         section = _detect_section(rows)
         if section is None:
             continue
-        table = _table_type(raw, table_html)
-
         for row in rows[header_index:]:
             if not row:
                 continue
@@ -319,8 +330,8 @@ def _validation_failure(raw, month_key):
     A nonempty parse alone is insufficient: parse_bulletin stamps the caller-supplied
     month onto every row, so a redirect to an older bulletin would otherwise silently
     relabel valid-but-wrong data. Historical pages require complete worldwide category
-    coverage (with one documented March 2003 exception); modern pages require the full
-    100-cell schema, rejecting truncated HTTP 200 responses before publication or caching.
+    coverage (with one documented March 2003 exception); modern pages require all
+    120 or 150 cells, rejecting truncated HTTP 200 responses before publication or caching.
     """
     year, month = (int(part) for part in month_key.split("-"))
     title_match = re.search(r"<title[^>]*>(.*?)</title>", raw, flags=re.S | re.I)
@@ -332,24 +343,30 @@ def _validation_failure(raw, month_key):
     if not expected_tokens.issubset(title_tokens):
         return f"page title {title!r} does not identify {month_key}"
 
-    entries = parse_bulletin(raw, month_key)
+    return _coverage_failure(parse_bulletin(raw, month_key), month_key)
+
+
+def _coverage_failure(entries, month_key):
     required_tables = ["finalAction"]
-    if (year, month) >= (2015, 10):
+    required_categories = EXPECTED_CATEGORIES
+    if month_key >= "2015-10":
         required_tables.append("datesForFiling")
+        required_categories = required_categories | {"EW", "SR"}
+    if month_key >= "2022-05":
+        required_categories = required_categories | {category for _, category in EB5_SET_ASIDES}
     for table in required_tables:
         categories = {
             entry["category"] for entry in entries
             if entry["table"] == table and entry["area"] == "worldwide"
         }
         # March 2003 contains one malformed source row; it is the sole known historical
-        # exception. A modern 9/10-category page is more likely truncated and must never
-        # replace a complete cache entry.
-        minimum_categories = 9 if month_key == "2003-03" else len(EXPECTED_CATEGORIES)
-        if len(categories & EXPECTED_CATEGORIES) < minimum_categories:
-            missing = ", ".join(sorted(EXPECTED_CATEGORIES - categories))
+        # exception. Never replace a modern page with a partial set of categories.
+        missing_categories = required_categories - categories
+        if len(missing_categories) > (1 if month_key == "2003-03" else 0):
+            missing = ", ".join(sorted(missing_categories))
             return f"incomplete {table} worldwide categories (missing: {missing})"
 
-    if (year, month) >= (2015, 10):
+    if month_key >= "2015-10":
         actual_keys = {
             (entry["table"], entry["category"], entry["area"])
             for entry in entries
@@ -357,7 +374,7 @@ def _validation_failure(raw, month_key):
         expected_keys = {
             (table, category, area)
             for table in required_tables
-            for category in EXPECTED_CATEGORIES
+            for category in required_categories
             for area in EXPECTED_AREAS
         }
         missing_keys = expected_keys - actual_keys
@@ -369,6 +386,19 @@ def _validation_failure(raw, month_key):
                 f"({len(missing_keys)} missing cells; examples: {examples})"
             )
     return None
+
+
+def _scraperapi_refusal(error):
+    """Only return fixed diagnostics. Provider errors can echo sensitive request data."""
+    try:
+        body = error.read(2048).lower()
+    except (OSError, http.client.HTTPException):
+        return "reason unknown"
+    if b"exceeds your max_cost" in body:
+        return "request exceeds max_cost"
+    if b"exhausted" in body and b"credits" in body:
+        return "credits exhausted"
+    return "reason unknown"
 
 
 def _request(request, display_url, retries=3, timeout=30):
@@ -390,6 +420,8 @@ def _request(request, display_url, retries=3, timeout=30):
         except urllib.error.HTTPError as error:
             status = error.code
             failure = f"HTTP {error.code}"
+            if status == 403 and request.host == "api.scraperapi.com":
+                failure += f" ({_scraperapi_refusal(error)})"
             error.close()
             # A Cloudflare block is deterministic for this egress identity; retrying it
             # only delays the useful route. A 404 is definitive for this candidate slug.
@@ -423,10 +455,10 @@ def _download_via_scraperapi(url, api_key):
 
     proxy_url = SCRAPERAPI_ENDPOINT + "?" + urllib.parse.urlencode({"url": url})
     request = urllib.request.Request(proxy_url, headers={
-        "x-sapi-api_key": api_key,
         "x-sapi-premium": "true",
         "x-sapi-max_cost": SCRAPERAPI_MAX_COST,
     })
+    request.add_unredirected_header("x-sapi-api_key", api_key)
     print(f"  ↪ ScraperAPI fallback for {url}", file=sys.stderr)
     return _request(
         request,
@@ -588,6 +620,33 @@ def fetch_page(
     return fetch_page_result(
         year, month, cache_dir, retries=retries, scraperapi=scraperapi,
         allow_scraperapi=allow_scraperapi).body
+
+
+def fetch_missing_pdf(year, month):
+    """Recover a missing bulletin, never replace an existing month with a mirror."""
+    month_key = _month_key((year, month))
+    label = f"{MONTH_NAMES[month - 1].title()} {year}"
+    try:
+        data, source = visa_bulletin_pdf.download(label)
+        charts = visa_bulletin_pdf.parse(data, label)
+        entries = _parse_charts(charts, month_key)
+        failure = _coverage_failure(entries, month_key)
+        if failure:
+            raise ValueError(failure)
+    except urllib.error.HTTPError as error:
+        error.close()
+        print(f"  ! AILA PDF for {month_key}: HTTP {error.code}", file=sys.stderr)
+        return []
+    except ImportError:
+        print(f"  ! AILA PDF for {month_key} requires pdfplumber", file=sys.stderr)
+        return []
+    except Exception as error:  # A malformed PDF must not break the rest of the refresh.
+        reason = str(error) if isinstance(error, ValueError) else type(error).__name__
+        print(f"  ! AILA PDF for {month_key}: {reason}", file=sys.stderr)
+        return []
+    print(f"  ↪ {month_key}: {len(entries)} cells from State PDF via AILA: {source}",
+          file=sys.stderr)
+    return entries
 
 
 def extract_archive_links(raw):
@@ -1080,6 +1139,9 @@ def main():
     parser.add_argument("--end", type=parse_month_arg, help="YYYY-MM inclusive")
     parser.add_argument("--out", type=Path, help="Output JSON path")
     parser.add_argument("--cache-dir", type=Path, help="Directory to cache raw HTML pages")
+    parser.add_argument(
+        "--incremental", action="store_true",
+        help="Reuse published JSON when HTML is absent, except for selected audits")
     parser.add_argument("--parse-file", type=Path, help="Parse a local HTML file instead of fetching")
     parser.add_argument("--month", help="YYYY-MM for --parse-file")
     parser.add_argument("--delay", type=float, default=1.5, help="Seconds between fetches")
@@ -1191,13 +1253,25 @@ def main():
 
     scraperapi = ScraperAPIFallback.from_environment()
     available = 0
-    # Fetch newest first so the bounded paid fallback is spent on the freshness-critical
-    # genuinely-new and hot months. Warm/history refreshes never use the paid fallback.
-    for year, month in reversed(months):
+    # A speculative next-month request can trip the proxy circuit breaker. Give
+    # overdue bulletins first use of the budget, then future months, then audits.
+    def priority(period):
+        if period in entries_by_month:
+            return 2
+        return 0 if period <= (now.year, now.month) else 1
+
+    for year, month in sorted(reversed(months), key=priority):
         month_tuple = (year, month)
         month_key = _month_key(month_tuple)
         cache_file = cache_dir / f"{month_key}.html" if cache_dir else None
         cached = bool(cache_file and cache_file.exists())
+
+        # A recovered PDF has JSON but no original HTML. Don't refetch that month
+        # every day (or the entire archive after a cold Actions cache restore).
+        if (args.incremental and month_tuple in entries_by_month and not cached
+                and month_key not in revalidation_months):
+            available += 1
+            continue
 
         if month_key in revalidation_months:
             # The workflow deliberately saves cache/state before later datasets run. If
@@ -1324,10 +1398,11 @@ def main():
                 raw = fetch_page(
                     year, month, cache_dir, scraperapi=scraperapi,
                     allow_scraperapi=True)
-                if raw is not None:
-                    entries = parse_bulletin(raw, month_key)
-                    if entries:
-                        entries_by_month[month_tuple] = entries
+                entries = parse_bulletin(raw, month_key) if raw is not None else []
+                if not entries and month_key >= "2022-05":
+                    entries = fetch_missing_pdf(year, month)
+                if entries:
+                    entries_by_month[month_tuple] = entries
 
         if (month_key in revalidation_months or not cached) and args.delay:
             time.sleep(args.delay)

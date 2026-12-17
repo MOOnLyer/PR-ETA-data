@@ -60,7 +60,11 @@ def valid_bulletin_html(year, month, areas=None):
         )
 
     family_labels = ["F1", "F2A", "F2B", "F3", "F4"]
-    employment_labels = ["1st", "2nd", "3rd", "4th", "5th Unreserved"]
+    employment_labels = ["1st", "2nd", "3rd", "Other Workers", "4th",
+                         "Certain Religious Workers", "5th Unreserved"]
+    if (year, month) >= (2022, 5):
+        employment_labels.extend(["5th Set Aside: Rural", "5th Set Aside: High Unemployment",
+                                  "5th Set Aside: Infrastructure"])
     parts = [
         f"<html><head><title>Visa Bulletin For {name} {year}</title></head><body>",
         "<p>final action date</p>",
@@ -159,6 +163,7 @@ class FetchPageTests(unittest.TestCase):
         self.assertNotIn("api_key", proxy_query)
         self.assertNotIn(api_key, proxy_request.full_url)
         self.assertEqual(proxy_headers["x-sapi-api_key"], api_key)
+        self.assertNotIn(api_key, proxy_request.headers.values())  # not forwarded on redirect
         self.assertEqual(proxy_headers["x-sapi-premium"], "true")
         self.assertEqual(proxy_headers["x-sapi-max_cost"], "10")
         self.assertEqual(proxy_timeout, 75)
@@ -352,6 +357,25 @@ class FetchPageTests(unittest.TestCase):
             urllib.parse.urlsplit(request.full_url).hostname == "api.scraperapi.com"
             for request, _timeout in self.calls), 1)
 
+    def test_proxy_403_only_logs_recognized_reasons_not_response_text(self):
+        for message, expected in [
+            ("This request exceeds your max_cost.", "request exceeds max_cost"),
+            ("You have exhausted the API Credits.", "credits exhausted"),
+            ("unrecognized upstream error", "reason unknown"),
+        ]:
+            with self.subTest(reason=expected):
+                response = io.BytesIO(f"{message} echoed-secret".encode())
+                error = urllib.error.HTTPError(
+                    bulletin.SCRAPERAPI_ENDPOINT, 403, "Forbidden", {}, response)
+                with patch.object(bulletin.urllib.request, "urlopen", side_effect=error), \
+                        redirect_stderr(io.StringIO()) as stderr:
+                    result = bulletin._download_via_scraperapi(
+                        bulletin.bulletin_urls(2026, 12)[0], "echoed-secret")
+                self.assertEqual(result.status, 403)
+                self.assertIn(expected, stderr.getvalue())
+                self.assertNotIn("echoed-secret", stderr.getvalue())
+                self.assertTrue(response.closed)
+
     def test_main_prioritizes_newest_fetch_but_writes_chronologically(self):
         fetched = []
 
@@ -409,7 +433,19 @@ class RevalidationTests(unittest.TestCase):
         failure = bulletin._validation_failure(worldwide_only, "2026-08")
 
         self.assertIn("incomplete modern bulletin schema", failure)
-        self.assertIn("80 missing cells", failure)
+        self.assertIn("120 missing cells", failure)
+
+    def test_complete_schema_depends_on_publication_month(self):
+        for year, month, count in [(2022, 4, 120), (2022, 5, 150), (2026, 12, 150)]:
+            month_key = f"{year}-{month:02d}"
+            page = valid_bulletin_html(year, month)
+            self.assertIsNone(bulletin._validation_failure(page, month_key))
+            self.assertEqual(len(bulletin.parse_bulletin(page, month_key)), count)
+            for label in ("Other Workers", "Certain Religious Workers", "5th Set Aside: Rural"):
+                if label in page:
+                    partial = page.replace(label, "unknown", 1)
+                    self.assertIn("incomplete finalAction", bulletin._validation_failure(
+                        partial, month_key))
 
     def test_forced_refresh_failure_returns_stale_page_without_modifying_cache(self):
         old = valid_bulletin_html(2026, 8)
@@ -1044,7 +1080,8 @@ class RevalidationTests(unittest.TestCase):
                 "--delay", "0",
                 "--revalidate", "weekly",
             ]
-            with patch.object(sys, "argv", argv):
+            with patch.object(sys, "argv", argv), patch.object(
+                    bulletin, "fetch_missing_pdf", return_value=[]) as pdf_fallback:
                 with patch.dict(os.environ, {
                     "SCRAPERAPI_KEY": "top-secret",
                     "SCRAPERAPI_MAX_REQUESTS": "4",
@@ -1069,6 +1106,7 @@ class RevalidationTests(unittest.TestCase):
         self.assertEqual(rows, baseline)
         self.assertEqual(len(cached_pages), 24)
         self.assertEqual(len(proxy_calls), 4)
+        pdf_fallback.assert_called_once_with(2026, 9)
 
     def test_revalidation_state_records_failed_attempt_without_claiming_success(self):
         state = {"version": 1, "months": {}}

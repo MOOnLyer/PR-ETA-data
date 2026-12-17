@@ -19,9 +19,16 @@ Raw URL pattern the app reads:
 the public government sources, committing any changes with the built-in token:
 
 - **U.S. Visa Bulletin** — `scripts/fetch_visa_bulletin.py` tries the canonical
-  travel.state.gov URL, then a validated official State Department sibling host if
-  Cloudflare blocks the runner (pages are cached between runs). If both official routes
-  fail, it can use ScraperAPI when an Actions secret named `SCRAPERAPI_KEY` is configured.
+  travel.state.gov URL, a State Department sibling host and, for bot blocks, optionally
+  ScraperAPI using the Actions secret `SCRAPERAPI_KEY`. It prioritizes missing current
+  and past months over probing next month.
+  If those HTML routes fail for a **missing** modern bulletin (May 2022 onward), it
+  looks for the State Department PDF in the [American Immigration Lawyers Association
+  library](https://www.aila.org/library/visa-bulletin-for-december-2026). The downloader
+  verifies the document month and publication ID, joins charts split across pages and
+  requires all 150 cells (15 categories × 5 areas × 2 charts). The log identifies the
+  source PDF. The mirror cannot revise an existing month.
+
   Monday's run non-destructively checks the newest two published bulletins plus two
   least-recently-attempted months from the trailing 24, so that window is covered about
   quarterly. A validated old page and its JSON rows remain in place until a complete
@@ -39,7 +46,7 @@ The government sites occasionally flake mid-run, so before committing the workfl
 that unexpectedly lost records is restored from HEAD, so a source or parser failure can
 never publish a shrink. Every script has an offline `--self-test`.
 
-ScraperAPI is deliberately a last resort: it activates only after an actual `403`/bot
+ScraperAPI is the last HTML route: it activates only after an actual `403`/bot
 block, an official-host `404` suppresses it, and JavaScript rendering is disabled. Each
 request is capped at 10 credits and each refresh at four proxy requests; the API key is
 sent in a request header rather than embedded in a URL. Rolling historical revalidation
@@ -50,6 +57,24 @@ From the Actions tab, `full_refresh=true` checks every known bulletin without de
 the existing cache first. Revalidation compares parsed `(table, category, area) → status`
 cells rather than raw HTML, so unrelated State Department template changes do not create
 false dataset revisions.
+
+### Check a bulletin locally
+
+Use a virtual environment and a **separate output file** for a single month. The fetcher
+writes only the requested range. For example, to reproduce the December recovery
+without spending proxy credits:
+
+```sh
+python3 -m pip install pdfplumber==0.11.9
+SCRAPERAPI_MAX_REQUESTS=0 python3 scripts/fetch_visa_bulletin.py \
+  --start 2026-12 --end 2026-12 --out december-check.json
+```
+
+Expect 150 entries for `2026-12`. The daily workflow uses the full historical range and
+`--incremental`: when HTML is absent, it retains published JSON between audits instead
+of downloading the entire archive. PDFs are parsed in memory, not saved as cached HTML.
+The freshness gate requires the current month even if a later month is present, and also
+requires next month starting on the 20th (UTC).
 
 The data is public government information; estimates derived from it in the app are
 statistical projections, **not legal advice**.

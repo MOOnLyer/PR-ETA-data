@@ -64,10 +64,14 @@ jobs:
           key: visa-bulletin-pages-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: visa-bulletin-pages-
 
+      - name: Install PDF reader for the U.S. bulletin fallback and ISA
+        run: python3 -m pip install --quiet pdfplumber==0.11.9
+
       - name: Test U.S. Visa Bulletin fetcher
         run: |
           python3 scripts/fetch_visa_bulletin.py --self-test
-          python3 -m unittest scripts.test_fetch_visa_bulletin
+          python3 scripts/check_bulletin_freshness.py --self-test
+          python3 -m unittest discover -s scripts -p 'test*.py'
 
       - name: Refresh U.S. Visa Bulletin
         env:
@@ -78,7 +82,7 @@ jobs:
           # only probes nonexistent pages and could consume paid proxy credits for 404s.
           END=$(date -u -d "$(date -u +%Y-%m-01) +1 month" +%Y-%m)
           python3 scripts/fetch_visa_bulletin.py --start 2001-12 --end "$END" \
-            --cache-dir .cache/vb --out us_visa_bulletin.json \
+            --incremental --cache-dir .cache/vb --out us_visa_bulletin.json \
             --revalidate "${{ steps.vb-mode.outputs.mode }}" \
             --revalidation-report "$GITHUB_STEP_SUMMARY"
 
@@ -99,7 +103,6 @@ jobs:
 
       - name: Refresh ISA processing periods
         run: |
-          python3 -m pip install --quiet pdfplumber
           python3 scripts/fetch_isa_periods.py --self-test
           python3 scripts/fetch_isa_periods.py --merge-into japan_processing_periods.json
 
