@@ -467,33 +467,49 @@ class CreditBudgetTests(unittest.TestCase):
         self.download = download.start()
         self.addCleanup(download.stop)
 
-    def test_usage_endpoint_is_read_only_and_secret_stays_out_of_urls(self):
-        with patch.object(bulletin.urllib.request, "urlopen") as get:
-            response = get.return_value.__enter__.return_value
+    def test_account_uses_only_fixed_https_connection_and_never_logs_key(self):
+        with patch.object(bulletin.http.client, "HTTPSConnection") as connect, \
+                redirect_stderr(io.StringIO()) as err:
+            connection = connect.return_value
+            response = connection.getresponse.return_value.__enter__.return_value
             response.status = 200
-            response.geturl.return_value = "https://api.scraperapi.com/account"
             response.read.return_value = b'{"usedCredits": 889.5, "requestCount": 45}'
-            self.assertEqual(bulletin._scraperapi_usage("test-secret"), 890)
-            request = get.call_args.args[0]
-            self.assertEqual(request.full_url, "https://api.scraperapi.com/account")
-            self.assertEqual(request.get_method(), "GET")
-            self.assertEqual(request.unredirected_hdrs["X-sapi-api_key"], "test-secret")
+            self.assertEqual(bulletin._scraperapi_usage("test-secret&"), 890)
+            connect.assert_called_once_with("api.scraperapi.com", timeout=15)
+            connection.request.assert_called_once_with("GET", "/account?api_key=test-secret%26")
+            connection.close.assert_called_once()
+            self.assertNotIn("test-secret", err.getvalue())
             self.download.assert_not_called()
 
     def test_missing_or_invalid_usage_disables_paid_requests_without_logging_secrets(self):
         for body in (b'{}', b'null', b'test-secret', b'{"requestCount":-1}',
                      b'{"requestCount": false}', b'{"requestCount": 1.1}'):
             with self.subTest(body=body), patch.object(
-                    bulletin.urllib.request, "urlopen") as get, redirect_stderr(io.StringIO()) as err:
-                response = get.return_value.__enter__.return_value
+                    bulletin.http.client, "HTTPSConnection") as get, redirect_stderr(io.StringIO()) as err:
+                response = get.return_value.getresponse.return_value.__enter__.return_value
                 response.status = 200
-                response.geturl.return_value = "https://api.scraperapi.com/account"
                 response.read.return_value = body
                 proxy = bulletin.ScraperAPIFallback("test-secret")
                 self.assertIsNone(proxy.fetch(self.url))
                 self.assertIsNone(proxy.fetch(self.url, premium=True))
                 self.assertNotIn("test-secret", err.getvalue())
                 self.assertEqual(get.call_count, 1)
+                self.download.assert_not_called()
+
+    def test_account_redirect_and_auth_failure_never_trigger_another_request(self):
+        for status in (301, 302, 401, 503):
+            with self.subTest(status=status), patch.object(
+                    bulletin.http.client, "HTTPSConnection") as connect, \
+                    redirect_stderr(io.StringIO()) as err:
+                connection = connect.return_value
+                connection.getresponse.return_value.__enter__.return_value.status = status
+                proxy = bulletin.ScraperAPIFallback("test-secret")
+                self.assertFalse(proxy.check_budget())
+                self.assertIsNone(proxy.fetch(self.url))
+                self.assertIn(f"HTTP {status}", err.getvalue())
+                self.assertNotIn("test-secret", err.getvalue())
+                self.assertEqual(connection.request.call_count, 1)
+                connection.close.assert_called_once()
                 self.download.assert_not_called()
 
     def test_reserves_each_tier_before_spending_even_if_provider_counter_lags(self):

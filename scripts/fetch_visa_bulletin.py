@@ -491,12 +491,19 @@ def _looks_like_bot_block(result):
 
 def _scraperapi_usage(api_key):
     """Read current-cycle usage without exposing the key or account details."""
-    request = urllib.request.Request(SCRAPERAPI_ENDPOINT + "account")
-    request.add_unredirected_header("x-sapi-api_key", api_key)
-    with urllib.request.urlopen(request, timeout=15) as response:
-        if response.status != 200 or response.geturl() != request.full_url:
-            raise ValueError("unexpected ScraperAPI account response")
-        data = json.loads(response.read(65537))
+    # Unlike the scrape endpoint, /account rejects x-sapi-api_key. Use the
+    # documented query parameter only on a fixed HTTPS connection. No redirects,
+    # URL logging, subprocess arguments or exception details containing the query.
+    connection = http.client.HTTPSConnection("api.scraperapi.com", timeout=15)
+    try:
+        connection.request("GET", "/account?" + urllib.parse.urlencode({"api_key": api_key}))
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise urllib.error.HTTPError(
+                    SCRAPERAPI_ENDPOINT + "account", response.status, "account check", {}, None)
+            data = json.loads(response.read(65537))
+    finally:
+        connection.close()
     if "usedCredits" in data:
         used = data["usedCredits"]
         if type(used) not in (int, float) or not math.isfinite(used) or used < 0:
