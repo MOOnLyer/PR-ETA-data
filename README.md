@@ -53,14 +53,21 @@ The two newest published months can use the same budget for official-source audi
 Rolling history and cache recovery are free only. Next month is checked for free every
 day but is eligible for paid recovery only from the 20th UTC.
 
-The fetcher limits paid attempts to four per run and **900 credits per ScraperAPI
-billing cycle**. It checks [current account usage](https://docs.scraperapi.com/account-management/credit-usage)
-before each attempt and reserves the full tier cost locally to cover delayed charges.
-Runs are serialized. An unavailable or invalid usage counter disables paid attempts,
-not the free routes. The limit protects this workflow; it cannot restrict spending by
-other clients sharing the key. It does not depend on the HTML cache or calendar month.
-Set the optional Actions secret `SCRAPERAPI_KEY` to enable the fallback. Manual runs
-also verify budget access without making a scrape or logging the key.
+The fetcher limits paid attempts to four per run and **900 credits in any rolling
+31 days** (plus a three-minute margin for in-flight requests). This covers a full
+monthly cycle without assuming a renewal date. Before each paid attempt on `main`
+it checks [account usage](https://docs.scraperapi.com/account-management/credit-usage)
+and pushes a timestamp and maximum tier cost to [the reservation ledger](.github/scraperapi-budget.json).
+The ledger counts **credits**, even when the provider reports only a request count.
+It is independent of the HTML cache and conservatively includes failed attempts.
+An unreadable account, missing or corrupt ledger, or failed push disables paid recovery
+without blocking the free routes. Do not reset the ledger when clearing the page cache.
+
+The workflow serializes runs. Only `main` can spend credits on Actions. Local runs use
+an independent ignored ledger under `.cache/`; neither this workflow nor its 100-credit
+reserve can control other clients sharing the key. Set the optional Actions secret
+`SCRAPERAPI_KEY` to enable the fallback. Manual runs also verify account access without
+making a scrape or logging the key.
 
 From the Actions tab, `full_refresh=true` checks every known bulletin without deleting
 the existing cache first. Revalidation compares parsed `(table, category, area) → status`

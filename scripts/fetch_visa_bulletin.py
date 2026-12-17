@@ -46,9 +46,10 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 if __package__:
-    from . import visa_bulletin_pdf
+    from . import scraperapi_budget, visa_bulletin_pdf
     from .check_bulletin_freshness import expected_month
 else:
+    import scraperapi_budget
     import visa_bulletin_pdf
     from check_bulletin_freshness import expected_month
 
@@ -61,7 +62,7 @@ SCRAPERAPI_ENDPOINT = "https://api.scraperapi.com/"
 SCRAPERAPI_TIMEOUT = 75
 SCRAPERAPI_STANDARD_COST = 10
 SCRAPERAPI_PREMIUM_COST = 20
-SCRAPERAPI_MONTHLY_CAP = 900
+SCRAPERAPI_MONTHLY_CAP = scraperapi_budget.MONTHLY_CAP
 SCRAPERAPI_DEFAULT_MAX_REQUESTS = 4
 MONTH_NAMES = ["january", "february", "march", "april", "may", "june", "july",
                "august", "september", "october", "november", "december"]
@@ -513,8 +514,9 @@ def _scraperapi_usage(api_key):
     count = data["requestCount"]
     if type(count) is not int or count < 0:
         raise ValueError("invalid ScraperAPI usage")
-    print("  ScraperAPI budget check: requestCount only", file=sys.stderr)
-    return count * SCRAPERAPI_PREMIUM_COST
+    # Some accounts expose only requestCount. Never rely on its units alone:
+    # the durable ledger also enforces the cap in actual tier credits.
+    return count
 
 
 class ScraperAPIFallback:
@@ -581,8 +583,17 @@ class ScraperAPIFallback:
             return None
         cost = _tier_cost(premium)
         if self.usage + cost > SCRAPERAPI_MONTHLY_CAP:
-            print(f"  ! ScraperAPI monthly cap: {self.usage} + {cost} exceeds "
-                  f"{SCRAPERAPI_MONTHLY_CAP}; skipping request", file=sys.stderr)
+            print("  ! ScraperAPI monthly cap would be exceeded; skipping request",
+                  file=sys.stderr)
+            return None
+        try:
+            if not scraperapi_budget.reserve(cost, publish=os.getenv("GITHUB_ACTIONS") == "true"):
+                print("  ! ScraperAPI 31-day credit budget reached", file=sys.stderr)
+                return None
+        except Exception as error:
+            print(f"  ! Cannot reserve ScraperAPI credits ({type(error).__name__}); "
+                  "paid routes disabled", file=sys.stderr)
+            self.api_key = ""
             return None
         self.usage += cost
         self.reserved += cost
@@ -1262,7 +1273,10 @@ def main():
             return 0
         if not proxy.check_budget():
             return 1
-        print(f"ScraperAPI account check OK; monthly cap {SCRAPERAPI_MONTHLY_CAP} credits")
+        scraperapi_budget.active_reservations(
+            scraperapi_budget.LEDGER.read_text(), int(time.time()))
+        print(f"ScraperAPI account check OK; reservation ledger valid; "
+              f"monthly cap {SCRAPERAPI_MONTHLY_CAP} credits")
         return 0
 
     if args.parse_file:

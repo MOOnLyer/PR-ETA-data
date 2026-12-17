@@ -87,6 +87,7 @@ class FetchPageTests(unittest.TestCase):
     def setUp(self):
         self.calls = []
         for mock in (patch.object(bulletin, "_scraperapi_usage", return_value=0),
+                     patch.object(bulletin.scraperapi_budget, "reserve", return_value=True),
                      patch.object(bulletin.time, "sleep")):
             mock.start()
             self.addCleanup(mock.stop)
@@ -458,6 +459,9 @@ class CreditBudgetTests(unittest.TestCase):
     url = bulletin.bulletin_urls(2026, 12)[0]
 
     def setUp(self):
+        reservation = patch.object(bulletin.scraperapi_budget, "reserve", return_value=True)
+        self.reserve = reservation.start()
+        self.addCleanup(reservation.stop)
         pause = patch.object(bulletin.time, "sleep")
         self.pause = pause.start()
         self.addCleanup(pause.stop)
@@ -532,6 +536,27 @@ class CreditBudgetTests(unittest.TestCase):
                 self.assertEqual(proxy.fetch(self.url) is not None, allowed)
             self.assertEqual(self.download.call_count, 2)
             self.assertEqual(self.pause.call_count, 3)
+
+    def test_no_network_scrape_if_reservation_cannot_be_persisted(self):
+        for failure in (False, OSError("test-secret")):
+            self.reserve.side_effect = [failure]
+            with patch.object(bulletin, "_scraperapi_usage", return_value=0), \
+                    redirect_stderr(io.StringIO()) as err:
+                proxy = bulletin.ScraperAPIFallback("test-secret")
+                self.assertIsNone(proxy.fetch(self.url))
+                self.assertNotIn("test-secret", err.getvalue())
+                self.assertEqual(proxy.remaining, 4)
+                self.assertEqual(proxy.reserved, 0)
+                self.download.assert_not_called()
+
+    def test_does_not_count_provider_catch_up_twice(self):
+        with patch.object(bulletin, "_scraperapi_usage", side_effect=[870, 880]):
+            proxy = bulletin.ScraperAPIFallback("test")
+            proxy.fetch(self.url)
+            proxy.fetch(self.url, premium=True)
+            self.assertEqual(proxy.usage, 900)
+            self.assertEqual(proxy.attempts, 2)
+            self.assertEqual([c.args[0] for c in self.reserve.call_args_list], [10, 20])
 
 
 class RevalidationTests(unittest.TestCase):
@@ -1211,6 +1236,7 @@ class RevalidationTests(unittest.TestCase):
                 "--revalidate", "weekly",
             ]
             with patch.object(sys, "argv", argv), patch.object(
+                    bulletin.scraperapi_budget, "reserve", return_value=True), patch.object(
                     bulletin, "_scraperapi_usage", return_value=0), patch.object(
                     bulletin.time, "sleep"), patch.object(
                     bulletin, "fetch_missing_pdf", return_value=[]) as pdf_fallback:

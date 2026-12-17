@@ -79,6 +79,9 @@ jobs:
           SCRAPERAPI_KEY: ${{ secrets.SCRAPERAPI_KEY }}
           SCRAPERAPI_MAX_REQUESTS: "4"
         run: |
+          # A paid attempt first commits its reservation to the shared ledger.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898270+github-actions[bot]@users.noreply.github.com"
           # State publishes at most the next month's bulletin. Looking six months ahead
           # only probes nonexistent pages and could consume paid proxy credits for 404s.
           END=$(date -u -d "$(date -u +%Y-%m-01) +1 month" +%Y-%m)
@@ -117,12 +120,10 @@ jobs:
 
       - name: Commit and push if changed
         run: |
-          if git diff --quiet; then
+          if git diff --quiet -- us_visa_bulletin.json japan_monthly_stats.json japan_processing_periods.json; then
             echo "Datasets unchanged."
             exit 0
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898270+github-actions[bot]@users.noreply.github.com"
           git add us_visa_bulletin.json japan_monthly_stats.json japan_processing_periods.json
           git commit -m "Refresh datasets (automated)"
           git push
