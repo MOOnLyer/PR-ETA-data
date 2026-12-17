@@ -150,7 +150,7 @@ class BulletinPDFTests(unittest.TestCase):
                 self.assertIn("december-2026", attempts[0])
                 self.assertEqual([c.args[0] for c in fetch.call_args_list],
                                  ["December 2026", "January 2027"])
-                self.assertEqual(sum("api.scraperapi.com" in url for url in attempts), 1)
+                self.assertFalse(any("api.scraperapi.com" in url for url in attempts))
                 self.assertNotIn("test-secret", errors.getvalue())
                 self.assertIn("150 cells from State PDF via AILA", errors.getvalue())
                 rows = json.loads(output.read_text())

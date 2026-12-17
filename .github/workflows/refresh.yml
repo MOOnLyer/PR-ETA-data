@@ -3,7 +3,8 @@
 # This repo is the public data mirror for the private PR ETA app: its raw URLs
 # (raw.githubusercontent.com/MOOnLyer/PR-ETA-data/main/*.json) are what the app's in-app
 # updater reads. The built-in GITHUB_TOKEN commits to this same repo; an optional
-# SCRAPERAPI_KEY secret is used only if both direct State Department routes fail.
+# SCRAPERAPI_KEY secret allows Standard, then Premium, after the free sources fail.
+# Serialize runs so credit checks and reservations never race another refresh.
 #
 # Runs daily: the three government sources each publish about monthly but on an
 # unpredictable day, so a daily poll catches new figures within 24h. Monday's run also
@@ -133,3 +134,11 @@ jobs:
       # described in scripts/check_bulletin_freshness.py.
       - name: Bulletin freshness gate
         run: python3 scripts/check_bulletin_freshness.py us_visa_bulletin.json
+
+      # Verify the read-only account endpoint even if no paid request was needed.
+      # This diagnostic must not prevent the free sources or publication from running.
+      - name: Verify ScraperAPI budget access (no scrape)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SCRAPERAPI_KEY: ${{ secrets.SCRAPERAPI_KEY }}
+        run: python3 scripts/fetch_visa_bulletin.py --check-budget

@@ -19,10 +19,8 @@ Raw URL pattern the app reads:
 the public government sources, committing any changes with the built-in token:
 
 - **U.S. Visa Bulletin** — `scripts/fetch_visa_bulletin.py` tries the canonical
-  travel.state.gov URL, a State Department sibling host and, for bot blocks, optionally
-  ScraperAPI using the Actions secret `SCRAPERAPI_KEY`. It prioritizes missing current
-  and past months over probing next month.
-  If those HTML routes fail for a **missing** modern bulletin (May 2022 onward), it
+  travel.state.gov URL and a State Department sibling host for both URL spellings.
+  Before spending credits on a **missing** modern bulletin (May 2022 onward), it
   looks for the State Department PDF in the [American Immigration Lawyers Association
   library](https://www.aila.org/library/visa-bulletin-for-december-2026). The downloader
   verifies the document month and publication ID, joins charts split across pages and
@@ -46,12 +44,23 @@ The government sites occasionally flake mid-run, so before committing the workfl
 that unexpectedly lost records is restored from HEAD, so a source or parser failure can
 never publish a shrink. Every script has an offline `--self-test`.
 
-ScraperAPI is the last HTML route: it activates only after an actual `403`/bot
-block, an official-host `404` suppresses it, and JavaScript rendering is disabled. Each
-request is capped at 10 credits and each refresh at four proxy requests; the API key is
-sent in a request header rather than embedded in a URL. Rolling historical revalidation
-never uses paid requests; only genuinely new pages and the two newest published months
-may share that bounded fallback.
+### ScraperAPI budget
+
+After the free routes, only blocked State URLs are eligible for ScraperAPI. Each URL
+gets Standard first (maximum 10 credits), then Premium (maximum 20) if Standard cannot
+retrieve a valid page. Rendering is off. A 404 skips further paid attempts for that URL.
+The two newest published months can use the same budget for official-source audits.
+Rolling history and cache recovery are free only. Next month is checked for free every
+day but is eligible for paid recovery only from the 20th UTC.
+
+The fetcher limits paid attempts to four per run and **900 credits per ScraperAPI
+billing cycle**. It checks [current account usage](https://docs.scraperapi.com/account-management/credit-usage)
+before each attempt and reserves the full tier cost locally to cover delayed charges.
+Runs are serialized. An unavailable or invalid usage counter disables paid attempts,
+not the free routes. The limit protects this workflow; it cannot restrict spending by
+other clients sharing the key. It does not depend on the HTML cache or calendar month.
+Set the optional Actions secret `SCRAPERAPI_KEY` to enable the fallback. Manual runs
+also verify budget access without making a scrape or logging the key.
 
 From the Actions tab, `full_refresh=true` checks every known bulletin without deleting
 the existing cache first. Revalidation compares parsed `(table, category, area) → status`

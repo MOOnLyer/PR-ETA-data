@@ -7,9 +7,8 @@ PRETACore's VisaBulletinParser ingests — with provenance "official".
 
 Source: https://travel.state.gov/.../visa-bulletin/{fiscalYear}/visa-bulletin-for-{month}-{year}.html
 The bulletin tables are static HTML, so JavaScript rendering is not required.
-If Cloudflare blocks that canonical host, the fetcher tries the same State Department
-content on an official sibling host, then optionally ScraperAPI when SCRAPERAPI_KEY is set.
-For missing modern months only, it can recover State's PDF from the AILA library.
+Try both State hosts and, for missing modern months, State's PDF in the AILA library.
+Only then consider ScraperAPI Standard and Premium for blocked State pages.
 
 Usage:
     # Fetch a range and write the canonical dataset:
@@ -34,6 +33,7 @@ import hashlib
 import html as htmllib
 import http.client
 import json
+import math
 import os
 import re
 import sys
@@ -47,8 +47,10 @@ from pathlib import Path
 
 if __package__:
     from . import visa_bulletin_pdf
+    from .check_bulletin_freshness import expected_month
 else:
     import visa_bulletin_pdf
+    from check_bulletin_freshness import expected_month
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15"
 PRIMARY_HOST = "travel.state.gov"
@@ -57,12 +59,14 @@ OFFICIAL_HOSTS = {PRIMARY_HOST, OFFICIAL_FALLBACK_HOST}
 BULLETIN_INDEX_PATH = "/content/travel/en/legal/visa-law0/visa-bulletin.html"
 SCRAPERAPI_ENDPOINT = "https://api.scraperapi.com/"
 SCRAPERAPI_TIMEOUT = 75
-SCRAPERAPI_MAX_COST = "10"
+SCRAPERAPI_STANDARD_COST = 10
+SCRAPERAPI_PREMIUM_COST = 20
+SCRAPERAPI_MONTHLY_CAP = 900
 SCRAPERAPI_DEFAULT_MAX_REQUESTS = 4
 MONTH_NAMES = ["january", "february", "march", "april", "may", "june", "july",
                "august", "september", "october", "november", "december"]
 DownloadResult = namedtuple("DownloadResult", "body status failure")
-PageFetchResult = namedtuple("PageFetchResult", "body disposition source")
+PageFetchResult = namedtuple("PageFetchResult", "body disposition source entries", defaults=[None])
 RevalidationPlan = namedtuple("RevalidationPlan", "hot warm")
 
 # Row-label prefix (normalized: lowercased, spaces/hyphens removed) -> USCategory raw value.
@@ -447,22 +451,28 @@ def _download(url, retries=3):
     return _download_result(url, retries=retries).body
 
 
-def _download_via_scraperapi(url, api_key):
+def _tier_cost(premium):
+    return SCRAPERAPI_PREMIUM_COST if premium else SCRAPERAPI_STANDARD_COST
+
+
+def _download_via_scraperapi(url, api_key, *, premium=False):
     """Fetch one validated State URL through ScraperAPI without putting its key in a URL."""
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https" or parsed.hostname not in OFFICIAL_HOSTS:
         raise ValueError(f"refusing to proxy non-State URL: {url}")
 
     proxy_url = SCRAPERAPI_ENDPOINT + "?" + urllib.parse.urlencode({"url": url})
-    request = urllib.request.Request(proxy_url, headers={
-        "x-sapi-premium": "true",
-        "x-sapi-max_cost": SCRAPERAPI_MAX_COST,
-    })
+    request = urllib.request.Request(proxy_url)
+    if premium:
+        request.add_header("x-sapi-premium", "true")
+    request.add_header("x-sapi-max_cost", str(_tier_cost(premium)))
     request.add_unredirected_header("x-sapi-api_key", api_key)
-    print(f"  ↪ ScraperAPI fallback for {url}", file=sys.stderr)
+    tier = "Premium" if premium else "Standard"
+    print(f"  ↪ ScraperAPI {tier} (max {_tier_cost(premium)} credits) for {url}",
+          file=sys.stderr)
     return _request(
         request,
-        f"ScraperAPI for {url}",
+        f"ScraperAPI {tier} for {url}",
         retries=1,  # ScraperAPI performs its own retries for up to about 70 seconds.
         timeout=SCRAPERAPI_TIMEOUT,
     )
@@ -479,12 +489,37 @@ def _looks_like_bot_block(result):
     )
 
 
+def _scraperapi_usage(api_key):
+    """Read current-cycle usage without exposing the key or account details."""
+    request = urllib.request.Request(SCRAPERAPI_ENDPOINT + "account")
+    request.add_unredirected_header("x-sapi-api_key", api_key)
+    with urllib.request.urlopen(request, timeout=15) as response:
+        if response.status != 200 or response.geturl() != request.full_url:
+            raise ValueError("unexpected ScraperAPI account response")
+        data = json.loads(response.read(65537))
+    if "usedCredits" in data:
+        used = data["usedCredits"]
+        if type(used) not in (int, float) or not math.isfinite(used) or used < 0:
+            raise ValueError("invalid ScraperAPI credit usage")
+        print("  ScraperAPI budget check: usedCredits available", file=sys.stderr)
+        return math.ceil(used)
+    count = data["requestCount"]
+    if type(count) is not int or count < 0:
+        raise ValueError("invalid ScraperAPI usage")
+    print("  ScraperAPI budget check: requestCount only", file=sys.stderr)
+    return count * SCRAPERAPI_PREMIUM_COST
+
+
 class ScraperAPIFallback:
     """A shared, run-bounded paid fallback with a credential-failure circuit breaker."""
 
     def __init__(self, api_key, max_requests=SCRAPERAPI_DEFAULT_MAX_REQUESTS):
         self.api_key = api_key.strip()
         self.remaining = max(0, max_requests)
+        self.usage = None
+        self.reserved = 0
+        self.attempts = 0
+        self.started = time.monotonic()
         self._limit_logged = False
 
     @classmethod
@@ -499,7 +534,27 @@ class ScraperAPIFallback:
             max_requests = SCRAPERAPI_DEFAULT_MAX_REQUESTS
         return cls(os.environ.get("SCRAPERAPI_KEY", ""), max_requests)
 
-    def fetch(self, url):
+    def check_budget(self):
+        """Check the provider's billing cycle, never a calendar month or cache file."""
+        if not self.api_key or not self.remaining:
+            return False
+        try:
+            used = _scraperapi_usage(self.api_key)
+        except Exception as error:  # Never print account data, URLs or request headers.
+            reason = (f"HTTP {error.code}" if isinstance(error, urllib.error.HTTPError)
+                      else type(error).__name__)
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+            print(f"  ! ScraperAPI usage unavailable ({reason}); paid routes disabled",
+                  file=sys.stderr)
+            self.api_key = ""
+            return False
+        # The provider's counter can lag by 15 seconds. Keep all our reservations
+        # until this run ends, but don't count them twice when the counter catches up.
+        self.usage = max(used, self.usage or 0)
+        return True
+
+    def fetch(self, url, *, premium=False):
         if not self.api_key:
             return None
         if self.remaining == 0:
@@ -509,11 +564,25 @@ class ScraperAPIFallback:
                 self._limit_logged = True
             return None
 
+        if self.attempts == 0:
+            # Actions serializes refresh jobs. Let the preceding job's last charge
+            # become visible even if that job was interrupted or immediately rerun.
+            delay = 16 - (time.monotonic() - self.started)
+            if delay > 0:
+                time.sleep(delay)
+        if not self.check_budget():
+            return None
+        cost = _tier_cost(premium)
+        if self.usage + cost > SCRAPERAPI_MONTHLY_CAP:
+            print(f"  ! ScraperAPI monthly cap: {self.usage} + {cost} exceeds "
+                  f"{SCRAPERAPI_MONTHLY_CAP}; skipping request", file=sys.stderr)
+            return None
+        self.usage += cost
+        self.reserved += cost
+        self.attempts += 1
         self.remaining -= 1
-        result = _download_via_scraperapi(url, self.api_key)
-        if result.status in (401, 403):
-            # ScraperAPI uses these for invalid/exhausted credentials or max-cost
-            # refusal. Another slug cannot repair account configuration this run.
+        result = _download_via_scraperapi(url, self.api_key, premium=premium)
+        if result.status in (401, 403, 429) and "exceeds max_cost" not in (result.failure or ""):
             self.api_key = ""
         return result
 
@@ -542,7 +611,7 @@ def _validated_body(result, source_url, month_key, cache_file):
 
 def fetch_page_result(
         year, month, cache_dir, retries=3, scraperapi=None, force_refresh=False,
-        allow_scraperapi=True, cache_fresh=True):
+        allow_scraperapi=True, cache_fresh=True, missing_month=False):
     """Fetch one bulletin and describe whether it came from cache, network, or stale data.
 
     A forced refresh retains a validated cached page until a validated replacement has
@@ -564,13 +633,10 @@ def fetch_page_result(
             print(f"  ! ignoring invalid cached bulletin {cache_file}: {failure}",
                   file=sys.stderr)
 
-    if allow_scraperapi:
-        scraperapi = scraperapi or ScraperAPIFallback.from_environment()
-    else:
-        scraperapi = ScraperAPIFallback("", 0)
     primary_urls = bulletin_urls(year, month, PRIMARY_HOST)
     official_fallback_urls = bulletin_urls(year, month, OFFICIAL_FALLBACK_HOST)
     cache_target = cache_file if cache_fresh else None
+    blocked_urls = []
 
     for primary_url, official_fallback_url in zip(primary_urls, official_fallback_urls):
         primary = _download_result(primary_url, retries=retries)
@@ -599,11 +665,19 @@ def fetch_page_result(
             continue
 
         if bot_blocked:
-            proxied = scraperapi.fetch(primary_url)
-        else:
-            proxied = None
-        if proxied is not None:
-            body = _validated_body(proxied, primary_url, month_key, cache_target)
+            blocked_urls.append(primary_url)
+
+    # Exhaust both direct slugs, then try the free PDF exactly once. A mirror
+    # must not overwrite an existing published month or its real HTML cache.
+    if missing_month and not force_refresh and month_key >= "2022-05":
+        entries = fetch_missing_pdf(year, month)
+        if entries:
+            return PageFetchResult(None, "refreshed", "aila", entries)
+
+    if allow_scraperapi and blocked_urls:
+        scraperapi = scraperapi or ScraperAPIFallback.from_environment()
+        for url in blocked_urls:
+            body = _fetch_proxied_page(url, scraperapi, month_key, cache_target)
             if body is not None:
                 return PageFetchResult(body, "refreshed", "scraperapi")
 
@@ -613,10 +687,24 @@ def fetch_page_result(
     return PageFetchResult(None, "unavailable", None)
 
 
+def _fetch_proxied_page(url, scraperapi, month_key, cache_target):
+    """Try Standard first. Don't pay Premium for a known missing page or account error."""
+    for premium in (False, True):
+        result = scraperapi.fetch(url, premium=premium)
+        if result is None:
+            break
+        body = _validated_body(result, url, month_key, cache_target)
+        if body is not None:
+            return body
+        if result.status not in (None, 200, 403) and result.status < 500:
+            break
+    return None
+
+
 def fetch_page(
         year, month, cache_dir, retries=3, scraperapi=None,
         allow_scraperapi=True):
-    """Backward-compatible body-only page fetch used by the incremental rebuild."""
+    """Backward-compatible HTML-only helper. PDF recovery returns rows, not HTML."""
     return fetch_page_result(
         year, month, cache_dir, retries=retries, scraperapi=scraperapi,
         allow_scraperapi=allow_scraperapi).body
@@ -1151,11 +1239,24 @@ def main():
     parser.add_argument(
         "--revalidation-report", type=Path,
         help="Append a Markdown summary of semantic revalidation results")
+    parser.add_argument(
+        "--check-budget", action="store_true",
+        help="Check ScraperAPI monthly usage without scraping or disclosing account data")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
 
     if args.self_test:
         return self_test()
+
+    if args.check_budget:
+        proxy = ScraperAPIFallback.from_environment()
+        if not proxy.api_key or not proxy.remaining:
+            print("ScraperAPI is not configured or is disabled; skipping budget check")
+            return 0
+        if not proxy.check_budget():
+            return 1
+        print(f"ScraperAPI account check OK; monthly cap {SCRAPERAPI_MONTHLY_CAP} credits")
+        return 0
 
     if args.parse_file:
         raw = args.parse_file.read_text(encoding="utf-8", errors="replace")
@@ -1395,12 +1496,12 @@ def main():
             else:
                 # With no prior rows, this is a genuinely new month. The downloader's
                 # full modern-schema validation is the publication guard.
-                raw = fetch_page(
+                result = fetch_page_result(
                     year, month, cache_dir, scraperapi=scraperapi,
-                    allow_scraperapi=True)
-                entries = parse_bulletin(raw, month_key) if raw is not None else []
-                if not entries and month_key >= "2022-05":
-                    entries = fetch_missing_pdf(year, month)
+                    missing_month=True, allow_scraperapi=month_key <= expected_month(now))
+                entries = result.entries
+                if result.body is not None:
+                    entries = parse_bulletin(result.body, month_key)
                 if entries:
                     entries_by_month[month_tuple] = entries
 
@@ -1445,6 +1546,9 @@ def main():
         with args.revalidation_report.open("a", encoding="utf-8") as summary:
             summary.write("\n".join(report) + "\n")
 
+    print(f"ScraperAPI: {scraperapi.attempts} scrape attempts, "
+          f"{scraperapi.reserved} credits reserved this run "
+          f"(monthly cap {SCRAPERAPI_MONTHLY_CAP})")
     print(f"\nWrote {len(all_entries)} entries from {available}/{len(months)} months "
           f"to {args.out}")
     return 0

@@ -86,6 +86,10 @@ def valid_bulletin_html(year, month, areas=None):
 class FetchPageTests(unittest.TestCase):
     def setUp(self):
         self.calls = []
+        for mock in (patch.object(bulletin, "_scraperapi_usage", return_value=0),
+                     patch.object(bulletin.time, "sleep")):
+            mock.start()
+            self.addCleanup(mock.stop)
 
     def _record(self, request, timeout):
         self.calls.append((request, timeout))
@@ -154,7 +158,8 @@ class FetchPageTests(unittest.TestCase):
         self.assertEqual(body, expected)
         self.assertEqual(
             [urllib.parse.urlsplit(call[0].full_url).hostname for call in self.calls],
-            ["travel.state.gov", "childabduction.state.gov", "api.scraperapi.com"])
+            ["travel.state.gov", "childabduction.state.gov",
+             "travel.state.gov", "childabduction.state.gov", "api.scraperapi.com"])
         proxy_request, proxy_timeout = self.calls[-1]
         proxy_query = urllib.parse.parse_qs(
             urllib.parse.urlsplit(proxy_request.full_url).query)
@@ -164,7 +169,7 @@ class FetchPageTests(unittest.TestCase):
         self.assertNotIn(api_key, proxy_request.full_url)
         self.assertEqual(proxy_headers["x-sapi-api_key"], api_key)
         self.assertNotIn(api_key, proxy_request.headers.values())  # not forwarded on redirect
-        self.assertEqual(proxy_headers["x-sapi-premium"], "true")
+        self.assertNotIn("x-sapi-premium", proxy_headers)
         self.assertEqual(proxy_headers["x-sapi-max_cost"], "10")
         self.assertEqual(proxy_timeout, 75)
 
@@ -172,6 +177,50 @@ class FetchPageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "refusing to proxy non-State URL"):
             bulletin._download_via_scraperapi(
                 "https://example.com/private", "top-secret")
+
+    def test_pdf_then_standard_then_premium_on_invalid_standard_html(self):
+        order = []
+        expected = valid_bulletin_html(2026, 12)
+
+        def open_url(request, timeout):
+            parsed = self._record(request, timeout)
+            if parsed.hostname in bulletin.OFFICIAL_HOSTS:
+                order.append(parsed.hostname)
+                raise http_error(request, 403)
+            headers = dict((k.lower(), v) for k, v in request.header_items())
+            order.append(headers["x-sapi-max_cost"])
+            self.assertNotIn("x-sapi-render", headers)
+            if headers.get("x-sapi-premium") == "true":
+                return FakeResponse(expected)
+            return FakeResponse(valid_bulletin_html(2026, 11))
+
+        def missing_pdf(year, month):
+            order.append("AILA")
+            return []
+
+        proxy = bulletin.ScraperAPIFallback("test")
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(bulletin, "fetch_missing_pdf", side_effect=missing_pdf), \
+                patch.object(bulletin.urllib.request, "urlopen", side_effect=open_url), \
+                redirect_stderr(io.StringIO()):
+            result = bulletin.fetch_page_result(
+                2026, 12, Path(directory), scraperapi=proxy, missing_month=True)
+            self.assertEqual((Path(directory) / "2026-12.html").read_text(), expected)
+        self.assertEqual(order, ["travel.state.gov", "childabduction.state.gov"] * 2
+                         + ["AILA", "10", "20"])
+        self.assertEqual(result.body, expected)
+        self.assertEqual(proxy.reserved, 30)
+        self.assertEqual(proxy.remaining, 2)
+
+    def test_premium_not_used_for_a_known_missing_page_or_account_error(self):
+        for status in (400, 401, 403, 404, 429):
+            proxy = bulletin.ScraperAPIFallback("test")
+            error = bulletin.DownloadResult(None, status, f"HTTP {status}")
+            with self.subTest(status=status), patch.object(
+                    bulletin, "_download_via_scraperapi", return_value=error) as download:
+                url = bulletin.bulletin_urls(2026, 12)[0]
+                self.assertIsNone(bulletin._fetch_proxied_page(url, proxy, "2026-12", None))
+                download.assert_called_once_with(url, "test", premium=False)
 
     def test_proxy_is_not_used_when_official_fallback_says_404(self):
         def open_url(request, timeout):
@@ -300,7 +349,7 @@ class FetchPageTests(unittest.TestCase):
                         body = self._fetch(2009, 10, cache_dir)
                 self.assertEqual(body, page, f"variant {index}")
 
-    def test_invalid_proxy_page_is_not_cached_and_next_slug_is_tried(self):
+    def test_free_alternate_slug_succeeds_before_any_paid_attempt(self):
         challenge = "<html><title>Attention Required! | Cloudflare</title></html>"
         expected = valid_bulletin_html(2012, 10)
 
@@ -331,6 +380,7 @@ class FetchPageTests(unittest.TestCase):
         self.assertEqual(body, expected)
         self.assertEqual(cached, expected)
         self.assertNotIn(challenge, cached)
+        self.assertFalse(any("api.scraperapi.com" in req.full_url for req, _ in self.calls))
 
     def test_proxy_failure_never_logs_or_urls_the_api_key(self):
         api_key = "never-log-this"
@@ -381,7 +431,7 @@ class FetchPageTests(unittest.TestCase):
 
         def fetch_page(year, month, _cache_dir, **_kwargs):
             fetched.append((year, month))
-            return valid_bulletin_html(year, month)
+            return bulletin.PageFetchResult(valid_bulletin_html(year, month), "refreshed", "test")
 
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "bulletins.json"
@@ -393,7 +443,7 @@ class FetchPageTests(unittest.TestCase):
                 "--delay", "0",
             ]
             with patch.object(sys, "argv", argv):
-                with patch.object(bulletin, "fetch_page", side_effect=fetch_page):
+                with patch.object(bulletin, "fetch_page_result", side_effect=fetch_page):
                     with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                         result = bulletin.main()
             rows = json.loads(output.read_text())
@@ -402,6 +452,70 @@ class FetchPageTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(fetched, [(2026, 8), (2026, 7)])
         self.assertEqual(written_months, ["2026-07", "2026-08"])
+
+
+class CreditBudgetTests(unittest.TestCase):
+    url = bulletin.bulletin_urls(2026, 12)[0]
+
+    def setUp(self):
+        pause = patch.object(bulletin.time, "sleep")
+        self.pause = pause.start()
+        self.addCleanup(pause.stop)
+        download = patch.object(
+            bulletin, "_download_via_scraperapi",
+            return_value=bulletin.DownloadResult(None, 500, "HTTP 500"))
+        self.download = download.start()
+        self.addCleanup(download.stop)
+
+    def test_usage_endpoint_is_read_only_and_secret_stays_out_of_urls(self):
+        with patch.object(bulletin.urllib.request, "urlopen") as get:
+            response = get.return_value.__enter__.return_value
+            response.status = 200
+            response.geturl.return_value = "https://api.scraperapi.com/account"
+            response.read.return_value = b'{"usedCredits": 889.5, "requestCount": 45}'
+            self.assertEqual(bulletin._scraperapi_usage("test-secret"), 890)
+            request = get.call_args.args[0]
+            self.assertEqual(request.full_url, "https://api.scraperapi.com/account")
+            self.assertEqual(request.get_method(), "GET")
+            self.assertEqual(request.unredirected_hdrs["X-sapi-api_key"], "test-secret")
+            self.download.assert_not_called()
+
+    def test_missing_or_invalid_usage_disables_paid_requests_without_logging_secrets(self):
+        for body in (b'{}', b'null', b'test-secret', b'{"requestCount":-1}',
+                     b'{"requestCount": false}', b'{"requestCount": 1.1}'):
+            with self.subTest(body=body), patch.object(
+                    bulletin.urllib.request, "urlopen") as get, redirect_stderr(io.StringIO()) as err:
+                response = get.return_value.__enter__.return_value
+                response.status = 200
+                response.geturl.return_value = "https://api.scraperapi.com/account"
+                response.read.return_value = body
+                proxy = bulletin.ScraperAPIFallback("test-secret")
+                self.assertIsNone(proxy.fetch(self.url))
+                self.assertIsNone(proxy.fetch(self.url, premium=True))
+                self.assertNotIn("test-secret", err.getvalue())
+                self.assertEqual(get.call_count, 1)
+                self.download.assert_not_called()
+
+    def test_reserves_each_tier_before_spending_even_if_provider_counter_lags(self):
+        for used, attempts, reserved in [(870, 2, 30), (871, 1, 10), (890, 1, 10),
+                                         (891, 0, 0), (900, 0, 0), (1000, 0, 0)]:
+            with self.subTest(used=used), patch.object(
+                    bulletin, "_scraperapi_usage", return_value=used), redirect_stderr(io.StringIO()):
+                self.download.reset_mock()
+                proxy = bulletin.ScraperAPIFallback("test")
+                bulletin._fetch_proxied_page(self.url, proxy, "2026-12", None)
+                self.assertEqual(self.download.call_count, attempts)
+                self.assertEqual(proxy.remaining, 4 - attempts)
+                self.assertEqual(proxy.reserved, reserved)
+
+    def test_new_run_uses_provider_cycle_even_if_local_cache_is_empty(self):
+        with patch.object(bulletin, "_scraperapi_usage", side_effect=[890, 900, 0]), \
+                redirect_stderr(io.StringIO()):
+            for allowed in [True, False, True]:
+                proxy = bulletin.ScraperAPIFallback("test")
+                self.assertEqual(proxy.fetch(self.url) is not None, allowed)
+            self.assertEqual(self.download.call_count, 2)
+            self.assertEqual(self.pause.call_count, 3)
 
 
 class RevalidationTests(unittest.TestCase):
@@ -1081,6 +1195,8 @@ class RevalidationTests(unittest.TestCase):
                 "--revalidate", "weekly",
             ]
             with patch.object(sys, "argv", argv), patch.object(
+                    bulletin, "_scraperapi_usage", return_value=0), patch.object(
+                    bulletin.time, "sleep"), patch.object(
                     bulletin, "fetch_missing_pdf", return_value=[]) as pdf_fallback:
                 with patch.dict(os.environ, {
                     "SCRAPERAPI_KEY": "top-secret",
