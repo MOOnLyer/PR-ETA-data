@@ -26068,5 +26068,115 @@
 "provenance": "official",
 "granted": 376,
 "denied": 160
+},
+{
+"month": "2026-10",
+"office": "fukuoka",
+"received": 66,
+"decided": 374,
+"pending": 4007,
+"provenance": "official",
+"granted": 198,
+"denied": 163
+},
+{
+"month": "2026-10",
+"office": "hiroshima",
+"received": 49,
+"decided": 417,
+"pending": 2822,
+"provenance": "official",
+"granted": 132,
+"denied": 282
+},
+{
+"month": "2026-10",
+"office": "kobe",
+"received": 43,
+"decided": 275,
+"pending": 3133,
+"provenance": "official",
+"granted": 119,
+"denied": 150
+},
+{
+"month": "2026-10",
+"office": "nagoya",
+"received": 292,
+"decided": 3114,
+"pending": 20217,
+"provenance": "official",
+"granted": 452,
+"denied": 2572
+},
+{
+"month": "2026-10",
+"office": "naha",
+"received": 28,
+"decided": 168,
+"pending": 763,
+"provenance": "official",
+"granted": 26,
+"denied": 137
+},
+{
+"month": "2026-10",
+"office": "osaka",
+"received": 182,
+"decided": 834,
+"pending": 14218,
+"provenance": "official",
+"granted": 438,
+"denied": 376
+},
+{
+"month": "2026-10",
+"office": "sapporo",
+"received": 16,
+"decided": 138,
+"pending": 962,
+"provenance": "official",
+"granted": 39,
+"denied": 98
+},
+{
+"month": "2026-10",
+"office": "sendai",
+"received": 29,
+"decided": 134,
+"pending": 1292,
+"provenance": "official",
+"granted": 14,
+"denied": 118
+},
+{
+"month": "2026-10",
+"office": "takamatsu",
+"received": 15,
+"decided": 97,
+"pending": 621,
+"provenance": "official",
+"granted": 15,
+"denied": 79
+},
+{
+"month": "2026-10",
+"office": "tokyo",
+"received": 850,
+"decided": 1420,
+"pending": 73729,
+"provenance": "official",
+"granted": 811,
+"denied": 514
+},
+{
+"month": "2026-10",
+"office": "yokohama",
+"received": 234,
+"decided": 553,
+"pending": 13164,
+"provenance": "official",
+"granted": 359,
+"denied": 174
 }
 ]
